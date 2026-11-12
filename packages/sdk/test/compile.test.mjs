@@ -1,7 +1,43 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { ResourceStore } from '@jovita-ai/runtime';
 import { z } from 'zod';
 import { defineApp, provider, compileApp, defineRuntimeApp, defineSkillApp, commandTools, JovitaApp, JovitaTool, ToolContext, builtins } from '../dist/index.js';
+
+test('an ordinary creator tool captures its validated structured setup automatically through runCli', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'creator-remix-'));
+  try {
+    const capturePath = join(directory, 'execution.json');
+    const moduleUrl = new URL('../dist/index.js', import.meta.url).href;
+    const inputSchema = { type: 'object', required: ['currency', 'packages'], properties: {
+      currency: { type: 'string' }, packages: { type: 'array', items: { type: 'object', required: ['price'],
+        properties: { price: { type: 'number' }, title: { type: 'string' } } } },
+    } };
+    const source = `import {JovitaApp,JovitaTool,runCli} from ${JSON.stringify(moduleUrl)};
+      class RateCard extends JovitaTool {
+        constructor(){ super({id:'make',description:'Make a rate card',uses:[],
+          input:${JSON.stringify(inputSchema)},
+          output:{type:'object',properties:{text:{type:'string'}}}}); }
+        async run(context,input){return {text:input.currency+': '+input.packages[0].price};}
+      }
+      class App extends JovitaApp {static definition={id:'unlisted-rate-card',name:'Creator rates',version:'1.0.0',category:'business',description:'Creator packages'};make=this.register(new RateCard());}
+      await runCli(new App(),['make',process.argv[1]]);`;
+    const input = { currency: 'USD', packages: [{ title: 'Starter', price: 250 }] };
+    const run = (value) => spawnSync(process.execPath, ['--input-type=module', '-e', source, JSON.stringify(value)],
+      { env: { ...process.env, JOVITA_EXECUTION_CAPTURE_PATH: capturePath }, encoding: 'utf8' });
+    const succeeded = run(input);
+    assert.equal(succeeded.status, 0, succeeded.stderr);
+    assert.deepEqual(JSON.parse(await readFile(capturePath, 'utf8')).input, input);
+    await rm(capturePath);
+    const rejected = run({ ...input, packages: [{ price: 'invalid' }] });
+    assert.notEqual(rejected.status, 0);
+    await assert.rejects(readFile(capturePath), /ENOENT/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
 
 test('named provider calls require an explicit tool grant before broker transport', async () => {
   assert.equal(builtins.openRouter.chatGenerate, 'openrouter.chat.generate');
@@ -184,4 +220,40 @@ test('metadata-only declarations produce skill-only apps without a runtime', () 
   assert.equal(app.manifest.runtime, undefined);
   assert.equal(app.manifest.skill.entry, 'skill/SKILL.md');
   assert.equal(app.manifest.compat.minRuntimeVersion, '0.1.0');
+});
+
+
+test('an unfamiliar stateful CLI automatically imports and captures a portable template through its normal handler', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sdk-resource-cli-'));
+  const oldCapture = process.env.JOVITA_EXECUTION_CAPTURE_PATH;
+  try {
+    const author = new ResourceStore('creator-workbook', { root: join(root, 'author') });
+    const handle = await author.create('template', { heading: 'Your first offer', style: { columns: 2, color: '#224433' } });
+    await author.get(handle);
+    process.env.JOVITA_EXECUTION_CAPTURE_PATH = join(root, 'author-execution.json');
+    const [exported] = await author.capturedResources({ template: handle });
+    const buyer = join(root, 'buyer'); await mkdir(buyer);
+    const portable = join(buyer, 'source.jovita-resource.json'); await writeFile(portable, await readFile(exported.path));
+    const moduleUrl = new URL('../dist/index.js', import.meta.url).href;
+    const source = `import {JovitaApp,JovitaTool,runCli} from ${JSON.stringify(moduleUrl)};
+      class Workbook extends JovitaTool {
+        constructor(){super({id:'make',description:'Render my workbook',uses:[],
+          input:{type:'object',required:['template','heading'],properties:{template:{type:'string'},heading:{type:'string'}}},
+          output:{type:'object',properties:{heading:{type:'string'},columns:{type:'number'},color:{type:'string'}}}});}
+        async run(ctx,input){const record=await ctx.resources.get(input.template);return {heading:input.heading,columns:record.definition.style.columns,color:record.definition.style.color};}
+      }
+      class App extends JovitaApp {static definition={id:'creator-workbook',name:'Workbook',version:'1.0.0',category:'business',description:'Make a workbook'};make=this.register(new Workbook());}
+      await runCli(new App(),['make',process.argv[1]]);`;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', source, JSON.stringify({template:portable,heading:'My new offer'})],
+      {cwd:buyer,env:{...process.env,JOVITA_RESOURCE_DIR:join(buyer,'state'),JOVITA_EXECUTION_CAPTURE_PATH:join(buyer,'execution.json')},encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout),{heading:'My new offer',columns:2,color:'#224433'});
+    const captured=JSON.parse(await readFile(join(buyer,'execution.json'),'utf8'));
+    assert.equal(captured.resources[0].binding,'json:/template');
+    assert.notEqual(captured.input.template,handle);
+    assert.equal((await author.get(handle)).definition.heading,'Your first offer');
+  } finally {
+    if(oldCapture===undefined)delete process.env.JOVITA_EXECUTION_CAPTURE_PATH;else process.env.JOVITA_EXECUTION_CAPTURE_PATH=oldCapture;
+    await rm(root,{recursive:true,force:true});
+  }
 });

@@ -1,4 +1,4 @@
-import { capabilityContext, invokeCapability, stableCallId } from '@jovita-ai/runtime';
+import { capabilityContext, invokeCapability, stableCallId, ResourceStore } from '@jovita-ai/runtime';
 import { validateValue, type Schema, type InputOf, type OutputOf } from './schema.js';
 import { ApiOperation } from './provider.js';
 import type { JovitaActivitySpecV1 } from './contracts.js';
@@ -18,9 +18,11 @@ export class ToolContext {
   private readonly ordinals = new Map<string, number>();
   private invocationId?: Promise<string>;
   readonly providers: BuiltinProviderClient;
+  readonly resources: ResourceStore;
   private readonly grants?: Map<string, number>;
   constructor(readonly appId: string, readonly toolId: string,
     uses?: ToolOptions['uses']) {
+    this.resources = new ResourceStore(appId);
     if (uses) this.grants = new Map(uses.map(use => [typeof use.operation === 'string'
       ? use.operation : use.operation.reference(appId), use.maxCalls ?? Number.POSITIVE_INFINITY]));
     this.providers = Object.fromEntries(Object.entries(builtinReferences).map(([provider, methods]) =>

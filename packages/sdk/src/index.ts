@@ -11,6 +11,7 @@ export { defineApp, provider, ProviderBuilder, ApiToolSpec } from './fluent.js';
 export { CommandApp, CommandToolSpec, commandTool, commandTools, isCommandApp } from './command-app.js';
 export type { CommandAppOptions, CommandToolInput, NamedCommandToolInput } from './command-app.js';
 export * from './contracts.js';
+export type { RemixRecipeV2, RemixInput, RemixStageV2, RemixAttemptState, RemixValue } from './remix.js';
 export { RuntimeApp, defineRuntimeApp, defineSkillApp, isRuntimeApp } from './runtime-app.js';
 export { builtinReferences as builtins, providerCatalog, findCatalogOperation } from '@jovita-ai/provider-catalog';
 export type { BuiltinProviderClient, BuiltinReferences } from '@jovita-ai/provider-catalog';

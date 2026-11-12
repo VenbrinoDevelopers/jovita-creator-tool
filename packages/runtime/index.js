@@ -143,3 +143,7 @@ export function requirePendingJobReceipt(result) {
     throw coded('OUTCOME_UNKNOWN', 'Submission response lacks a valid job ID; delivery was not acknowledged.');
   }
 }
+
+export { recordValidatedExecution, exportPortableProject, restorePortableProject } from './remix.js';
+
+export { ResourceStore } from './resources.js';
