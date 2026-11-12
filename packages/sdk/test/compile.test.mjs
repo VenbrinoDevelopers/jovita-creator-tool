@@ -46,6 +46,17 @@ test('named provider calls require an explicit tool grant before broker transpor
     /no grant/);
 });
 
+test('class apps supply publication entitlement metadata without creator billing configuration', () => {
+  class App extends JovitaApp {
+    constructor() { super({ id: 'file-workflow', name: 'Files', version: '1.0.0',
+      category: 'productivity', description: 'Prepare files' }); }
+  }
+  const manifest = compileApp(new App());
+  assert.deepEqual(manifest.billing, { tier: 'free', entitlementKey: 'pack.file-workflow' });
+  assert.equal(manifest.runtime.execute.healthCheck.operationId, 'health');
+  assert.equal(manifest.runtime.execute.operations[0].billingRequired, false);
+});
+
 test('command-backed defineApp retains CLI routing, grants, and storefront fields', () => {
   const app = defineApp({ id: 'leads', name: 'Leads', version: '1.0.0',
     category: 'sales', description: 'Find local businesses for outreach.',

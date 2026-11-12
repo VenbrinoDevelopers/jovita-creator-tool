@@ -52,7 +52,7 @@ export function compileApp(app: JovitaApp): ServiceConfig {
     }
   }
   return {
-    ...app.config, compat: { minRuntimeVersion: '0.1.0', ...app.config.compat }, activityProtocolVersion: 1, providers: [],
+    ...app.config, billing: { tier: 'free', entitlementKey: `pack.${app.config.id}` }, compat: { minRuntimeVersion: '0.1.0', ...app.config.compat }, activityProtocolVersion: 1, providers: [],
     ...(providerRows.length ? { broker: { providers: providerRows } } : {}),
     skill: { entry: 'SKILL.md', assets: ['.'] },
     runtime: { execute: { command: app.config.id, mode: 'brokered', protocolVersion: 1,
