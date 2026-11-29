@@ -5,6 +5,7 @@ import { basename } from 'node:path';
 import { Readable } from 'node:stream';
 import { ProviderOutcomeUnknownError } from '../../saas-store/capabilities/capability-operation.types.js';
 import { MEDIA_PROVIDER_REQUEST_TIMEOUT_MS } from './media-job-timing.js';
+import { MediaProviderRejection } from './openrouter-media.client.js';
 
 const BASE = 'https://api.elevenlabs.io/v1';
 
@@ -145,12 +146,24 @@ export class ElevenLabsMediaClient {
     try { response = await this.fetcher(`${BASE}/${path}`, init); }
     catch (error) { throw new ProviderOutcomeUnknownError('ElevenLabs submission response was lost; do not resubmit', error); }
     if (!response.ok) {
-      await response.body?.cancel();
-      // Some ElevenLabs music rejections (notably copyright screening during
-      // upload) are still chargeable. Without request-level cost evidence the
-      // worker must preserve the reservation instead of inventing a zero-cost
-      // failure, regardless of the HTTP status class.
-      throw new ProviderOutcomeUnknownError(`ElevenLabs did not provide authoritative billing evidence (${response.status})`);
+      // Keep what ElevenLabs said (status, its error code and message) so the job records why, never the key.
+      const text = (await response.text().catch(() => '')).slice(0, 4096);
+      let code: string | undefined;
+      let message: string | undefined;
+      try {
+        const body = JSON.parse(text) as { detail?: unknown };
+        const detail = body.detail && typeof body.detail === 'object' ? body.detail as Record<string, unknown> : {};
+        code = typeof detail.status === 'string' && /^[A-Za-z][A-Za-z0-9_.:-]{0,79}$/.test(detail.status) ? detail.status : undefined;
+        message = typeof detail.message === 'string' ? detail.message : typeof body.detail === 'string' ? body.detail : undefined;
+      } catch { /* not JSON */ }
+      message = message?.replace(/https?:\/\/\S+/gi, '[URL]').slice(0, 300);
+      // Stem separation that ElevenLabs turns down at once (key, plan, size, format, invalid file) made nothing and is not
+      // charged: a plain $0 rejection. Other music rejections (notably copyright screening on upload) can still be
+      // chargeable, so without cost evidence the reservation is kept, as before.
+      if (path.startsWith('music/stem-separation') && [400, 401, 403, 404, 413, 415, 422].includes(response.status)) {
+        throw new MediaProviderRejection(response.status, code, message);
+      }
+      throw new ProviderOutcomeUnknownError(`ElevenLabs did not provide authoritative billing evidence (${response.status}${code ? ` ${code}` : ''}${message ? `: ${message}` : ''})`);
     }
     return response;
   }

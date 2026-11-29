@@ -85,7 +85,7 @@ describe('OpenRouterModelEngine', () => {
             packId: 'video-editor',
             capability: 'openrouter.audio.transcribe',
             payload: {
-                max_duration_seconds: 50,
+                max_duration_seconds: 120,
                 model: 'deepgram/nova-3',
                 input_audio: {
                     provider_input: {
@@ -126,6 +126,34 @@ describe('OpenRouterModelEngine', () => {
         });
     });
 
+    it('sends compact MP3 transcription chunks in the format OpenRouter expects', async () => {
+        const bytes = Buffer.from('ID3speech-audio');
+        const sha256 = createHash('sha256').update(bytes).digest('hex');
+        const providerFetch = vi.fn()
+            .mockResolvedValueOnce(new Response(bytes, { headers: { 'content-length': String(bytes.length) } }))
+            .mockResolvedValueOnce(Response.json({ text: 'Hello.', duration: 1,
+                words: [{ word: 'Hello.', start: 0, end: 1 }],
+                segments: [{ text: 'Hello.', start: 0, end: 1 }],
+                usage: { seconds: 1, cost: 0.0001 } }));
+        vi.stubGlobal('fetch', providerFetch);
+        const adapter = new OpenRouterModelEngine(
+            { resolve: vi.fn().mockResolvedValue({ apiKey: 'openrouter-key' }) } as never,
+            { resolveRuntimeAttachment: vi.fn().mockResolvedValue({ attachmentId: 'mp3-1',
+                url: 'https://private.example.test/audio.mp3', kind: 'audio', mimeType: 'audio/mpeg',
+                size: bytes.length, sha256 }) } as never,
+        );
+        await adapter.invoke({ environment: 'development', ownerId: 'owner-1', packId: 'video-editor',
+            capability: 'openrouter.audio.transcribe', payload: {
+                max_duration_seconds: 120, model: 'deepgram/nova-3',
+                input_audio: { provider_input: { attachment_id: 'mp3-1', mime_type: 'audio/mpeg',
+                    size: bytes.length, sha256 } }, response_format: 'verbose_json',
+                timestamp_granularities: ['segment', 'word'], provider: { options: { deepgram: {
+                    diarize: true, smart_format: true, punctuate: true, detect_language: true } } },
+            } });
+        const outbound = JSON.parse(String((providerFetch.mock.calls[1]?.[1] as RequestInit).body));
+        expect(outbound.input_audio).toEqual({ data: bytes.toString('base64'), format: 'mp3' });
+    });
+
     it('rejects transcription model substitution before reading private audio', async () => {
         const uploads = { resolveRuntimeAttachment: vi.fn() };
         const adapter = new OpenRouterModelEngine(
@@ -141,6 +169,22 @@ describe('OpenRouterModelEngine', () => {
                 payload: { model: 'some/more-expensive-model', max_duration_seconds: 50 },
             }),
         ).rejects.toThrow('Unsupported OpenRouter transcription model');
+        expect(uploads.resolveRuntimeAttachment).not.toHaveBeenCalled();
+    });
+
+    it('rejects transcription chunks longer than two minutes before reading private audio', async () => {
+        const uploads = { resolveRuntimeAttachment: vi.fn() };
+        const adapter = new OpenRouterModelEngine(
+            { resolve: vi.fn().mockResolvedValue({ apiKey: 'openrouter-key' }) } as never,
+            uploads as never,
+        );
+        await expect(adapter.invoke({
+            environment: 'development',
+            ownerId: 'owner-1',
+            packId: 'video-editor',
+            capability: 'openrouter.audio.transcribe',
+            payload: { model: 'deepgram/nova-3', max_duration_seconds: 121 },
+        })).rejects.toThrow('Transcription chunks must be between 1 and 120 seconds');
         expect(uploads.resolveRuntimeAttachment).not.toHaveBeenCalled();
     });
 
@@ -312,6 +356,33 @@ describe('OpenRouterModelEngine', () => {
         });
         expect(error.getResponse()).not.toHaveProperty('providerMessage');
     });
+
+    it('distinguishes exhausted upstream prepayment from the OpenRouter account balance', () => {
+        const error = openRouterClientError('openrouter.images.generate', { providerStatus: 402,
+            providerMessage: 'Your prepayment credits are depleted. Please go to a private project URL.' });
+        expect(error.getResponse()).toMatchObject({ code: 'PROVIDER_MODEL_BILLING_UNAVAILABLE', charged: false, retrySafe: false });
+        expect(JSON.stringify(error.getResponse())).not.toContain('private project URL');
+        expect(openRouterClientError('openrouter.images.generate', { providerStatus: 402,
+            providerMessage: 'Your prepayment credits are depleted.', providerLimitSource: 'openrouter_key_limit',
+        }).getResponse()).toMatchObject({ code: 'PROVIDER_ACCOUNT_UNAVAILABLE', providerLimitSource: 'openrouter_key_limit' });
+    });
+
+    it.each(['openrouter_in_flight_budget', 'openrouter_key_limit', 'openrouter_credits'])(
+        'preserves safe payment rejection category %s without returning raw provider text', async (limitSource) => {
+            vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ error: {
+                code: 402, message: 'private provider message', metadata: { limit_source: limitSource },
+            } }, { status: 402 })));
+            const adapter = new OpenRouterModelEngine({ resolve: vi.fn().mockResolvedValue({ apiKey: 'test-key' }) } as never);
+            try {
+                await adapter.invoke({ environment: 'development', packId: 'brandkit', capability: 'openrouter.images.generate',
+                    payload: { model: 'test/image', prompt: 'Test' } } as never);
+                expect.fail('Expected payment authorization rejection');
+            } catch (error) {
+                expect((error as any).getResponse()).toMatchObject({ code: 'PROVIDER_ACCOUNT_UNAVAILABLE', providerLimitSource: limitSource, charged: false, retrySafe: false });
+                expect(JSON.stringify((error as any).getResponse())).not.toContain('private provider message');
+            }
+        },
+    );
 
     it('finds IMAGE_OTHER in bounded raw metadata after a generic reason field', async () => {
         vi.stubGlobal(

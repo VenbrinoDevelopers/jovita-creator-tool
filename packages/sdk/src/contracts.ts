@@ -41,6 +41,8 @@ export interface ServiceConfig {
 }
 
 export interface BrokerDeclaration {
+  /** Generated for shared file handoff; older brokers reject this feature before publication. */
+  resourceProtocolVersion?: 1;
   providers: Array<{
     id: string;
     name: string;

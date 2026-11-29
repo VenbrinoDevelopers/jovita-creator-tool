@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import type { Model } from 'mongoose';
 import { randomUUID } from 'node:crypto';
@@ -9,7 +9,9 @@ import { SecretCryptoService } from '../../core/security/secret-crypto.service.j
 import { UploadsService } from '../uploads/uploads.service.js';
 import { MediaProcessingService } from '../jobs/media-processing.service.js';
 import { MediaSourceService } from '../jobs/media-source.service.js';
-import { VoiceProfile, type VoiceProfileDocument } from './voice-profile.schema.js';
+import { VoiceProfile, type VoiceProfileDocument, type VoiceProviderClone } from './voice-profile.schema.js';
+import { MiniappProviderCredentialService } from '../../../credentials/admin-credential.service.js';
+import { MonidAudioClient } from '../jobs/monid-audio.client.js';
 
 @Injectable()
 export class VoiceLibraryService {
@@ -19,7 +21,48 @@ export class VoiceLibraryService {
     private readonly uploads: UploadsService,
     private readonly sources: MediaSourceService,
     private readonly processing: MediaProcessingService,
+    @Optional() private readonly credentials?: MiniappProviderCredentialService,
   ) {}
+  private readonly logger = new Logger(VoiceLibraryService.name);
+
+  /** The provider copy of this voice for one tool developer's connection, if one was made. */
+  async providerClone(ownerId: string, voiceId: string, key: { provider: 'heygen'; environment: string; creatorId: string }): Promise<VoiceProviderClone | undefined> {
+    const row = await this.voices.findOne({ ownerId, voiceId: this.id(voiceId, 'voiceId'), status: 'active' }).select('+providerClones').lean();
+    if (!row) throw new NotFoundException('Saved voice not found');
+    return (row.providerClones ?? []).find(clone => clone.provider === key.provider && clone.environment === key.environment && clone.creatorId === key.creatorId);
+  }
+
+  /** Records a new provider copy. Returns false when the voice is gone or a copy for this connection already exists. */
+  async recordProviderClone(ownerId: string, voiceId: string, clone: VoiceProviderClone): Promise<boolean> {
+    const result = await this.voices.updateOne(
+      { ownerId, voiceId: this.id(voiceId, 'voiceId'), status: 'active',
+        providerClones: { $not: { $elemMatch: { provider: clone.provider, environment: clone.environment, creatorId: clone.creatorId } } } },
+      { $push: { providerClones: clone } });
+    return result.modifiedCount === 1;
+  }
+
+  async setProviderCloneStatus(ownerId: string, voiceId: string, key: { provider: 'heygen'; environment: string; creatorId: string }, status: 'active' | 'failed'): Promise<void> {
+    await this.voices.updateOne({ ownerId, voiceId: this.id(voiceId, 'voiceId') },
+      { $set: { 'providerClones.$[clone].status': status } },
+      { arrayFilters: [{ 'clone.provider': key.provider, 'clone.environment': key.environment, 'clone.creatorId': key.creatorId }] });
+  }
+
+  /** Deletes every provider copy. Copies that could not be deleted are kept on the row so the deletion can be retried. */
+  private async deleteProviderClones(ownerId: string, voiceId: string, clones: VoiceProviderClone[]): Promise<VoiceProviderClone[]> {
+    const left: VoiceProviderClone[] = [];
+    for (const clone of clones) {
+      try {
+        if (!this.credentials) throw new Error('Provider credentials are unavailable');
+        const config = await this.credentials.resolveCreator(clone.environment, clone.creatorId, 'monid');
+        await new MonidAudioClient(String(config.apiKey ?? '')).deleteHeygenVoice(clone.providerVoiceId);
+      } catch (error) {
+        this.logger.warn(`voice_clone_delete_failed voice=${voiceId} provider=${clone.provider} error=${error instanceof Error ? error.message : 'unknown'}`);
+        left.push(clone);
+      }
+    }
+    if (left.length !== clones.length) await this.voices.updateOne({ ownerId, voiceId }, { $set: { providerClones: left } });
+    return left;
+  }
 
   async save(ownerId: string, input: {
     name: string;
@@ -101,7 +144,21 @@ export class VoiceLibraryService {
     };
   }
   async rename(ownerId: string, voiceId: string, name: string) { try { const row = await this.voices.findOneAndUpdate({ ownerId, voiceId: this.id(voiceId, 'voiceId'), status: 'active' }, { $set: { name: this.name(name) }, $inc: { revision: 1 } }, { returnDocument: 'after' }).lean(); if (!row) throw new NotFoundException('Saved voice not found'); return this.view(row); } catch (error) { if ((error as { code?: number }).code === 11000) throw new ConflictException('A saved voice already uses this name'); throw error; } }
-  async delete(ownerId: string, voiceId: string, confirm: string) { const id = this.id(voiceId, 'voiceId'); if (confirm !== id) throw new BadRequestException('Voice deletion confirmation does not match'); const row = await this.voices.findOneAndUpdate({ ownerId, voiceId: id, status: 'active' }, { $set: { status: 'deleting' }, $inc: { revision: 1 } }, { returnDocument: 'after' }).lean(); if (!row) throw new NotFoundException('Saved voice not found'); await this.uploads.deleteLibraryAttachments(ownerId, row.referenceAssetIds, `voice-library:${id}`); await this.voices.deleteOne({ ownerId, voiceId: id, status: 'deleting' }); return { status: 'deleted', voice_id: id }; }
+  async delete(ownerId: string, voiceId: string, confirm: string) {
+    const id = this.id(voiceId, 'voiceId');
+    if (confirm !== id) throw new BadRequestException('Voice deletion confirmation does not match');
+    // A deletion that stopped on a provider copy left the voice 'deleting'; asking again finishes it.
+    const row = await this.voices.findOneAndUpdate({ ownerId, voiceId: id, status: { $in: ['active', 'deleting'] } },
+      { $set: { status: 'deleting' }, $inc: { revision: 1 } }, { returnDocument: 'after' }).select('+providerClones').lean();
+    if (!row) throw new NotFoundException('Saved voice not found');
+    // Provider copies go first: the user's voice must not stay at a provider after they deleted it here.
+    if ((row.providerClones ?? []).length && (await this.deleteProviderClones(ownerId, id, row.providerClones)).length) {
+      throw new ServiceUnavailableException({ code: 'VOICE_CLONE_DELETE_PENDING', message: 'The voice is hidden, but its copy at the voice provider could not be deleted yet. Try deleting again.' });
+    }
+    await this.uploads.deleteLibraryAttachments(ownerId, row.referenceAssetIds, `voice-library:${id}`);
+    await this.voices.deleteOne({ ownerId, voiceId: id, status: 'deleting' });
+    return { status: 'deleted', voice_id: id };
+  }
   private view(row: Pick<VoiceProfile, 'voiceId' | 'name' | 'status' | 'revision'> & { createdAt?: Date; updatedAt?: Date }) { return { voice_id: row.voiceId, name: row.name, status: row.status, revision: row.revision, created_at: row.createdAt, updated_at: row.updatedAt }; }
   private name(value: string) { const name = String(value ?? '').trim(); if (!name || name.length > 80) throw new BadRequestException('Voice name is required'); return name; }
   private id(value: string, label: string) { const id = String(value ?? '').trim(); if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$/.test(id)) throw new BadRequestException(`${label} is invalid`); return id; }

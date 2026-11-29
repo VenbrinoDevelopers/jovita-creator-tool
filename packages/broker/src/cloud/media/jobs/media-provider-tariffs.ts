@@ -13,7 +13,8 @@ const ELEVENLABS_TARIFF_VERSION = 'elevenlabs-api-2026-09-07';
 
 export function elevenLabsTariffForOperation(operationId: string): ProviderTariffSnapshot {
   const operation = operationId.split('-').slice(0, -1).join('-') || operationId;
-  const multiplier = operation === 'separate-stems' && operationId.includes('2-stems') ? 0.5 : 1;
+  // ElevenLabs bills 2 and 6 stems alike (measured 28 Nov 2026), so there is no 2-stem discount.
+  const multiplier = 1;
   if (!['generate', 'upload', 'extend', 'remix', 'replace-section', 'insert-section', 'separate-stems', 'score-video'].includes(operation)) {
     throw new Error(`No qualified ElevenLabs tariff for ${operation}`);
   }

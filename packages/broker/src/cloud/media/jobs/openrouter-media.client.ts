@@ -4,21 +4,26 @@ import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ProviderOutcomeUnknownError } from '../../saas-store/capabilities/capability-operation.types.js';
 import { MEDIA_PROVIDER_REQUEST_TIMEOUT_MS } from './media-job-timing.js';
+import { SPEECH_MODEL_SPECS, speechFormat, speechModelSpec } from './speech-models.js';
 
 const BASE = 'https://openrouter.ai/api/v1';
 const VIDEO_MODELS = new Set([
   'bytedance/seedance-2.0-mini', 'bytedance/seedance-2.0',
   'google/veo-3.1-fast', 'google/veo-3.1',
-  'runway/aleph-2', 'bytedance/seedance-2.5', 'heygen/avatar-iv',
+  'runway/aleph-2', 'bytedance/seedance-2.5',
   'minimax/hailuo-3',
   'minimax/hailuo-3-max',
+  'bytedance/seedance-2.5-flash', 'bytedance/seedance-2.0-fast',
+  'google/gemini-omni-1.2-flash', 'google/gemini-omni-1.1-flash',
+  'black-forest-labs/flux-video-edit', 'alibaba/wan-3.0',
+  // Create Video (23 Nov 2026). No HeyGen models (founder's decision, 23 Nov 2026).
+  'google/veo-3.1-lite', 'kwaivgi/kling-v3.0-std',
 ]);
-const SPEECH_MODELS = new Set([
-  'microsoft/mai-voice-2-flash', 'microsoft/mai-voice-2', 'minimax/speech-2.8-hd',
-  'fish-audio/s2.1-pro',
-]);
+// Speech models and their request shapes live in speech-models.ts.
+const SPEECH_MODELS = new Set(Object.keys(SPEECH_MODEL_SPECS));
 const MUSIC_MODELS = new Set(['google/lyria-3-clip-preview', 'google/lyria-3-pro-preview']);
-const TRANSCRIPTION_MODEL = 'deepgram/nova-3';
+// Word-timed transcription routes. Nova-3 is the default; the others are kept for tool qualification runs.
+const TRANSCRIPTION_MODELS = new Set(['deepgram/nova-3', 'openai/whisper-large-v3-turbo', 'elevenlabs/scribe-v2']);
 
 function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -161,7 +166,7 @@ export class OpenRouterMediaClient {
     const allowed = kind === 'video' ? VIDEO_MODELS : SPEECH_MODELS;
     return (Array.isArray(body.data) ? body.data : []).map(object).filter(model =>
       kind === 'audio' ? MUSIC_MODELS.has(String(model.id))
-        : kind === 'transcription' ? String(model.id) === TRANSCRIPTION_MODEL
+        : kind === 'transcription' ? TRANSCRIPTION_MODELS.has(String(model.id))
           : allowed.has(String(model.id)));
   }
 
@@ -212,9 +217,9 @@ export class OpenRouterMediaClient {
 
   async speech(payload: Record<string, unknown>, signal?: AbortSignal): Promise<{ response: Response; generationId: string | null }> {
     if (!SPEECH_MODELS.has(String(payload.model)) || typeof payload.input !== 'string' || !payload.input.trim()
-      || payload.input.length > 5000 || payload.response_format !== 'mp3') throw new Error('Invalid speech request');
+      || payload.input.length > 5000 || payload.response_format !== speechFormat(payload.model)) throw new Error('Invalid speech request');
     const references = payload.input_references;
-    if (payload.model === 'fish-audio/s2.1-pro') {
+    if (speechModelSpec(payload.model).shape === 'stateless-clone') {
       if (payload.voice !== undefined || !Array.isArray(references) || references.length < 1 || references.length > 2) {
         throw new Error('Fish speech requires one private stateless voice reference');
       }
@@ -240,7 +245,7 @@ export class OpenRouterMediaClient {
 
   async transcribe(payload: Record<string, unknown>, signal?: AbortSignal): Promise<{ body: Record<string, unknown>; generationId: string | null }> {
     const audio = object(payload.input_audio);
-    if (payload.model !== TRANSCRIPTION_MODEL || typeof audio.data !== 'string' || !audio.data
+    if (!TRANSCRIPTION_MODELS.has(String(payload.model)) || typeof audio.data !== 'string' || !audio.data
       || audio.data.length > 48 * 1024 * 1024 || !['wav', 'mp3', 'flac', 'm4a', 'ogg', 'webm', 'aac'].includes(String(audio.format))) {
       throw new Error('Invalid transcription request');
     }

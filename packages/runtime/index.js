@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createConnection } from 'node:net';
+import { isResourceReference } from './resource-handoff.js';
 
 const automaticCallOrdinals = new Map();
 
@@ -132,6 +133,27 @@ export async function capabilityContext() {
   return frame(socketPath, { type: 'context', callId: `call_${randomUUID()}`, token }, 30_000, 64 * 1024);
 }
 
+/** Upload once into the buyer's R2 storage; this never calls a paid provider. */
+export async function uploadResource(path, options = {}) {
+  const { socketPath, token } = brokerContext();
+  const context = await capabilityContext();
+  if (context.resource_handoff !== 1) throw coded('RESOURCE_RUNTIME_UPDATE_REQUIRED', 'This runtime needs the shared file handoff update.');
+  const result = await frame(socketPath, { type: 'resource', action: 'upload', path,
+    ...(options.kind ? { kind: options.kind } : {}), ...(options.mimeType ? { mimeType: options.mimeType } : {}),
+    token }, 180_000, 64 * 1024);
+  if (!isResourceReference(result)) throw coded('RESOURCE_PROTOCOL_ERROR', 'Upload did not return a Jovita resource.');
+  return result;
+}
+
+/** Materialize an owned resource into the workspace without exposing a signed URL. */
+export async function downloadResource(reference, path) {
+  if (!isResourceReference(reference)) throw coded('RESOURCE_REFERENCE_INVALID', 'Use a Jovita resource reference.');
+  const { socketPath, token } = brokerContext();
+  const context = await capabilityContext();
+  if (context.resource_handoff !== 1) throw coded('RESOURCE_RUNTIME_UPDATE_REQUIRED', 'This runtime needs the shared file handoff update.');
+  return frame(socketPath, { type: 'resource', action: 'download', reference, path, token }, 180_000, 64 * 1024);
+}
+
 export async function recoverCapability(callId, originInvocationId, capability) {
   const { socketPath, token } = brokerContext();
   return frame(socketPath, { type: 'recover', callId, originInvocationId, capability, token }, 120_000, 32 * 1024 * 1024);
@@ -147,3 +169,6 @@ export function requirePendingJobReceipt(result) {
 export { recordValidatedExecution, exportPortableProject, restorePortableProject } from './remix.js';
 
 export { ResourceStore } from './resources.js';
+
+export { resourceReference, isResourceReference, resourceInput, resourceOutput, readResourceContract, validateResourceSchema,
+  resourceFromAttachment, prepareResourceInputs } from './resource-handoff.js';

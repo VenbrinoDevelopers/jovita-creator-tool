@@ -2,9 +2,16 @@ import type { JovitaApp } from './app.js';
 import { schemaJson } from './schema.js';
 import type { ServiceConfig } from './contracts.js';
 import { isCommandApp } from './command-app.js';
+import { validateResourceSchema } from '@jovita-ai/runtime';
+
+function withResourceProtocol(config: ServiceConfig): ServiceConfig {
+  const usesResources = config.broker?.providers.some(provider => provider.operations.some(operation =>
+    validateResourceSchema(operation.inputSchema, 'input') + validateResourceSchema(operation.outputSchema, 'output') > 0));
+  return usesResources ? { ...config, broker: { ...config.broker!, resourceProtocolVersion: 1 } } : config;
+}
 
 export function compileApp(app: JovitaApp): ServiceConfig {
-  if (isCommandApp(app)) return app.serviceConfig();
+  if (isCommandApp(app)) return withResourceProtocol(app.serviceConfig());
   const providers = app.providers();
   const tools = app.tools();
   const providerIds = new Set<string>();
@@ -51,13 +58,14 @@ export function compileApp(app: JovitaApp): ServiceConfig {
       throw new Error(`Operation ${ref} is not granted to any tool`);
     }
   }
-  return {
-    ...app.config, billing: { tier: 'free', entitlementKey: `pack.${app.config.id}` }, compat: { minRuntimeVersion: '0.1.0', ...app.config.compat }, activityProtocolVersion: 1, providers: [],
+  return withResourceProtocol({
+    ...app.config, billing: { tier: 'free', entitlementKey: `pack.${app.config.id}` },
+    compat: { minRuntimeVersion: '0.1.0', ...app.config.compat }, activityProtocolVersion: 1, providers: [],
     ...(providerRows.length ? { broker: { providers: providerRows } } : {}),
     skill: { entry: 'SKILL.md', assets: ['.'] },
     runtime: { execute: { command: app.config.id, mode: 'brokered', protocolVersion: 1,
       operations: [{ id: 'health', argvPrefix: ['health'], capabilities: [], billingRequired: false,
         activity: { kind: 'check', object: 'app health', icon: 'check' } }, ...runtimeOperations],
       healthCheck: { command: app.config.id, args: ['health'], operationId: 'health' } } },
-  };
+  });
 }

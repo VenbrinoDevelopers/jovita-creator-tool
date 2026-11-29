@@ -109,6 +109,8 @@ The 17 retained first-party miniapps use this `defineApp` path in the Jovita Saa
 
 Run the standalone broker with `docker compose -f compose.broker.yml up --build` after setting `JOVITA_BROKER_SHARED_SECRET` and `JOVITA_DATA_ENCRYPTION_KEY` to separate random values of at least 32 characters. Compose seeds the versioned public catalog before starting the broker. Its health endpoint is `/health`; internal endpoints require signed requests. External creator API calls work without Jovita Cloud. Cloud-only media, hosting, Google Workspace, and owned-resource actions need their respective infrastructure and server callbacks. Jovita Cloud owns buyer billing and creator earnings. Command apps import `@jovita-ai/sdk/runtime`; direct SDK workflows use `ctx.call()`.
 
+For a local development broker, put its database, Redis, shared secret, encryption key, host, and port in an ignored `packages/broker/.env`, then run `npm run broker:dev` from this repository or `npm run start:dev` from `packages/broker`. Restart the command after editing broker source. The broker keeps this configuration locally; a Jovita Cloud server connecting to it must use the same shared secret and encryption key.
+
 Tagging a reviewed commit `broker-vX.Y.Z` builds `ghcr.io/venbrinodevelopers/jovita-broker:broker-vX.Y.Z` from this repository. Deploy that image on a private network with the same MongoDB collections and encryption key used during migration, and run `npm run catalog:seed -w @jovita-ai/broker` once before startup. Do not expose `/internal/broker/*` to the public internet.
 
 ## npm releases

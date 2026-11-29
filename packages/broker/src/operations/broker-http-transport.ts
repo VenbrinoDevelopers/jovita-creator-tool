@@ -1,6 +1,8 @@
 import { BadGatewayException, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { createHash } from 'node:crypto';
+import { open, unlink } from 'node:fs/promises';
 import ipaddr from 'ipaddr.js';
 import { Agent, FormData, fetch as providerFetch } from 'undici';
 import { SecretCryptoService } from '../security/secret-crypto.service.js';
@@ -9,10 +11,51 @@ import { BrokerConnection, BrokerProviderProfile } from '../catalog/broker-catal
 import type { RuntimeOperationPlan } from './broker-operation-plan.js';
 import { extractMediaResult, prepareMediaRequest } from './media-presets.js';
 import { stageProviderMedia } from './provider-media.js';
+import { ProviderFile } from './provider-file.js';
 
 /** Bounded, DNS-checked transport for all declared external HTTP operations. */
 export class BrokerHttpTransport {
   constructor(private readonly crypto: SecretCryptoService) {}
+
+  /** Public result URLs never receive the provider's credentials or follow redirects. */
+  async stageResource(rawUrl: string, destination: string, maxBytes: number, mimeType: string) {
+    let url: URL;
+    try { url = new URL(rawUrl); } catch { throw new BadGatewayException('Provider resource URL is invalid'); }
+    if (rawUrl.length > 8192 || url.protocol !== 'https:' || url.username || url.password || url.hash
+      || (url.port && url.port !== '443')) throw new BadGatewayException('Provider resource must use public HTTPS');
+    await this.assertPublicHost(url.hostname);
+    const dispatcher = this.publicDispatcher();
+    let file: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      const response = await providerFetch(url, { method: 'GET', redirect: 'error',
+        signal: AbortSignal.timeout(60_000), dispatcher });
+      const length = response.headers.get('content-length');
+      const type = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase();
+      if (!response.ok || !response.body || (length !== null && (!/^\d+$/.test(length)
+        || Number(length) < 1 || Number(length) > maxBytes))
+        || (type && type !== mimeType && type !== 'application/octet-stream')) {
+        await response.body?.cancel();
+        throw new BadGatewayException('Provider resource could not be downloaded within its declared limits');
+      }
+      file = await open(destination, 'wx', 0o600);
+      let size = 0;
+      const hash = createHash('sha256');
+      for await (const chunk of response.body) {
+        const bytes = Buffer.from(chunk);
+        size += bytes.length;
+        if (size > maxBytes) throw new BadGatewayException('Provider resource exceeded its byte limit');
+        hash.update(bytes);
+        await file.writeFile(bytes);
+      }
+      if (!size || (length !== null && size !== Number(length))) throw new BadGatewayException('Provider resource was incomplete');
+      await file.sync();
+      return { path: destination, size, sha256: hash.digest('hex') };
+    } catch {
+      await file?.close().catch(() => {}); file = undefined;
+      await unlink(destination).catch(() => {});
+      throw new BadGatewayException('Provider resource could not be delivered');
+    } finally { await file?.close(); await dispatcher.close(); }
+  }
 
   async downloadMedia(profile: BrokerProviderProfile, connection: BrokerConnection,
     path: string, jobId: string, kind: 'video' | 'audio', maxBytes: number, destination: string,
@@ -65,12 +108,18 @@ export class BrokerHttpTransport {
     if (operation.method !== 'GET') {
       if (operation.executionKind === 'http-multipart') requestBody = this.multipartBody(body, operation.maxRequestBytes);
       else if (operation.executionKind === 'http-binary') {
+        const file = Object.values(body).length === 1 ? Object.values(body)[0] : undefined;
+        if (file instanceof ProviderFile) {
+          headers['content-type'] = this.contentType(file.mimeType, 'application/octet-stream');
+          requestBody = file.bytes;
+        } else {
         if (Object.keys(body).some(field => !['dataBase64', 'contentType'].includes(field))
           || typeof body.dataBase64 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(body.dataBase64)) {
           throw new BadRequestException('Binary input requires base64 data and an optional content type');
         }
         headers['content-type'] = this.contentType(body.contentType, 'application/octet-stream');
         requestBody = Buffer.from(body.dataBase64, 'base64');
+        }
       } else {
         headers['content-type'] = 'application/json';
         requestBody = JSON.stringify(body);
@@ -141,6 +190,13 @@ export class BrokerHttpTransport {
     let estimatedBytes = 0;
     for (const [name, value] of Object.entries(fields)) {
       if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name)) throw new BadRequestException('Invalid multipart field');
+      if (value instanceof ProviderFile) {
+        estimatedBytes += Buffer.byteLength(name) + Buffer.byteLength(value.fileName) + value.bytes.length + 1_024;
+        if (estimatedBytes > maxBytes) throw new BadRequestException('Multipart operation request is too large');
+        form.append(name, new Blob([new Uint8Array(value.bytes)], { type: this.contentType(value.mimeType, 'application/octet-stream') }),
+          value.fileName.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || 'resource');
+        continue;
+      }
       if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
         const textValue = String(value);
         estimatedBytes += Buffer.byteLength(name) + Buffer.byteLength(textValue) + 1_024;
@@ -240,6 +296,17 @@ export class BrokerHttpTransport {
     try { addresses = await lookup(host, { all: true }); }
     catch { throw new BadRequestException('Provider host could not be resolved'); }
     if (!addresses.length || addresses.some(item => !this.publicAddress(item.address))) throw new BadRequestException('Provider host resolves to a restricted address');
+  }
+  private publicDispatcher() {
+    return new Agent({ connect: { lookup: (hostname, options, callback) => {
+      void lookup(hostname, { all: true, family: typeof options === 'object' ? options.family : 0 })
+        .then(addresses => {
+          if (!addresses.length || addresses.some(address => !this.publicAddress(address.address))) {
+            callback(new Error('Resource address is not public'), '', 0);
+          } else if (typeof options === 'object' && options.all) callback(null, addresses);
+          else callback(null, addresses[0]!.address, addresses[0]!.family);
+        }).catch(error => callback(error, '', 0));
+    } } });
   }
   publicAddress(address: string) {
     try {

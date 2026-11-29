@@ -18,6 +18,24 @@ export class VoiceProfile {
   @Prop({ type: String, enum: ['self', 'authorized'], required: true }) consentType!: 'self' | 'authorized';
   @Prop({ type: String, enum: ['active', 'deleting'], required: true, default: 'active', index: true }) status!: 'active' | 'deleting';
   @Prop({ type: Number, required: true, default: 0 }) revision!: number;
+  /**
+   * Copies of this voice made at a provider so a tool can change speech into it (HeyGen speech-to-speech via Monid).
+   * One per tool developer's Monid connection, made only after the user ticked consent, deleted with the voice.
+   */
+  @Prop({ type: [{ _id: false, provider: { type: String, enum: ['heygen'], required: true }, environment: { type: String, required: true },
+    creatorId: { type: String, required: true }, providerVoiceId: { type: String, required: true },
+    status: { type: String, enum: ['pending', 'active', 'failed'], required: true }, consentedAt: { type: Date, required: true } }],
+    default: [], select: false })
+  providerClones!: VoiceProviderClone[];
+}
+
+export interface VoiceProviderClone {
+  provider: 'heygen';
+  environment: string;
+  creatorId: string;
+  providerVoiceId: string;
+  status: 'pending' | 'active' | 'failed';
+  consentedAt: Date;
 }
 
 export const VoiceProfileSchema = SchemaFactory.createForClass(VoiceProfile);

@@ -16,3 +16,6 @@ export { RuntimeApp, defineRuntimeApp, defineSkillApp, isRuntimeApp } from './ru
 export { builtinReferences as builtins, providerCatalog, findCatalogOperation } from '@jovita-ai/provider-catalog';
 export type { BuiltinProviderClient, BuiltinReferences } from '@jovita-ai/provider-catalog';
 export type { RuntimeAppDeclaration, RuntimeAppOptions, SkillAppOptions } from './runtime-app.js';
+
+export { resourceReference, resourceInput, resourceOutput, resourceFromAttachment, uploadResource, downloadResource } from '@jovita-ai/runtime';
+export type { ResourceReference, ResourceInputOptions, ResourceOutputOptions } from '@jovita-ai/runtime';

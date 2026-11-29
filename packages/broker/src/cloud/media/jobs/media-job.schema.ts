@@ -9,9 +9,10 @@ export class MediaJob {
   @Prop({ type: String, required: true }) jobId!: string;
   @Prop({ type: String, required: true }) ownerId!: string;
   @Prop({ type: String, required: true }) environment!: string;
-  @Prop({ type: String, required: true }) conversationId!: string;
-  @Prop({ type: String, required: true }) packId!: string;
-  @Prop({ type: String, required: true }) invocationId!: string;
+  @Prop({ type: String, required: function (this: MediaJob) { return !this.toolJobId; } }) conversationId!: string;
+  @Prop({ type: String, required: function (this: MediaJob) { return !this.toolJobId; } }) packId!: string;
+  @Prop({ type: String, required: function (this: MediaJob) { return !this.toolJobId; } }) invocationId!: string;
+  @Prop({ type: String }) toolJobId?: string;
   @Prop({ type: String, required: true }) callId!: string;
   @Prop({ type: String, required: true }) operationId!: string;
   @Prop({ type: String, required: true }) submissionId!: string;
@@ -57,3 +58,5 @@ MediaJobSchema.index({ environment: 1, provider: 1, providerRequestId: 1 }, {
 MediaJobSchema.index({ ownerId: 1, conversationId: 1, createdAt: -1 });
 MediaJobSchema.index({ nextAttemptAt: 1, leaseUntil: 1, providerState: 1 });
 // No TTL: unresolved jobs and their minimal settlement evidence must survive reconciliation.
+
+MediaJobSchema.index({ environment: 1, toolJobId: 1, callId: 1 }, { unique: true, partialFilterExpression: { toolJobId: { $type: 'string' } } });

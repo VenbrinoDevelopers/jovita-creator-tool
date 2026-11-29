@@ -82,6 +82,18 @@ export class OpenRouterModelEngine {
             });
         }
         const config = await this.credentials.resolve(input.environment, input.packId, this.providerId);
+        return this.invokeWithConfig(input, config);
+    }
+
+    async invokeTool(input: Pick<CapabilityCallInput, 'ownerId' | 'capability' | 'payload' | 'signal'> & { environment: string; credentialCreatorId?: string }): Promise<CapabilityCallResult> {
+        // Unit-priced tools run on the developer's own key.
+        const config = input.credentialCreatorId
+            ? await this.credentials.resolveCreator(input.environment, input.credentialCreatorId, this.providerId)
+            : await this.credentials.resolveEnvironment(input.environment, this.providerId);
+        return this.invokeWithConfig(input, config);
+    }
+
+    private async invokeWithConfig(input: Pick<CapabilityCallInput, 'ownerId' | 'capability' | 'payload' | 'signal'>, config: Record<string, unknown>): Promise<CapabilityCallResult> {
         const mappedInput =
             input.capability === OPENROUTER_TRANSCRIPTION_CAPABILITY
                 ? await this.prepareTranscriptionPayload(input)
@@ -168,7 +180,7 @@ export class OpenRouterModelEngine {
         return mapOpenRouterResult(input.capability, mappedInput, response.body, response.requestId);
     }
 
-    private async prepareTranscriptionPayload(input: CapabilityCallInput): Promise<Record<string, unknown>> {
+    private async prepareTranscriptionPayload(input: Pick<CapabilityCallInput, 'ownerId' | 'capability' | 'payload' | 'signal'>): Promise<Record<string, unknown>> {
         const payload = input.payload;
         const allowedPayloadKeys = new Set([
             'max_duration_seconds',
@@ -186,8 +198,8 @@ export class OpenRouterModelEngine {
             throw new BadRequestException('Unsupported OpenRouter transcription model');
         }
         const maxSeconds = Number(payload.max_duration_seconds);
-        if (!Number.isSafeInteger(maxSeconds) || maxSeconds < 1 || maxSeconds > 50) {
-            throw new BadRequestException('Transcription chunks must be between 1 and 50 seconds');
+        if (!Number.isSafeInteger(maxSeconds) || maxSeconds < 1 || maxSeconds > 120) {
+            throw new BadRequestException('Transcription chunks must be between 1 and 120 seconds');
         }
         if (payload.response_format !== 'verbose_json') {
             throw new BadRequestException('Video Editor requires verbose transcription output');
@@ -232,12 +244,13 @@ export class OpenRouterModelEngine {
         const attachmentId = required(providerInput.attachment_id, 'Transcription provider input');
         const expectedHash = required(providerInput.sha256, 'Transcription input checksum').toLowerCase();
         const expectedSize = Number(providerInput.size);
+        const mediaType = String(providerInput.mime_type ?? '');
         if (
             !/^[a-f0-9]{64}$/.test(expectedHash) ||
             !Number.isSafeInteger(expectedSize) ||
             expectedSize < 4 ||
             expectedSize > MAX_TRANSCRIPTION_AUDIO_BYTES ||
-            providerInput.mime_type !== 'audio/flac'
+            !['audio/flac', 'audio/mpeg'].includes(mediaType)
         ) {
             throw new BadRequestException('Transcription provider input is invalid');
         }
@@ -245,7 +258,7 @@ export class OpenRouterModelEngine {
         if (
             !attachment?.url ||
             attachment.kind !== 'audio' ||
-            attachment.mimeType !== 'audio/flac' ||
+            attachment.mimeType !== mediaType ||
             attachment.sha256 !== expectedHash ||
             attachment.size !== expectedSize
         ) {
@@ -265,14 +278,17 @@ export class OpenRouterModelEngine {
         const bytes = await readBoundedPrivateAudio(response, expectedSize);
         if (
             bytes.length !== expectedSize ||
-            bytes.subarray(0, 4).toString('ascii') !== 'fLaC' ||
+            !(mediaType === 'audio/flac'
+                ? bytes.subarray(0, 4).toString('ascii') === 'fLaC'
+                : bytes.subarray(0, 3).toString('ascii') === 'ID3'
+                    || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)) ||
             createHash('sha256').update(bytes).digest('hex') !== expectedHash
         ) {
             throw new BadGatewayException('Private transcription input failed integrity validation');
         }
         return {
             ...payload,
-            input_audio: { data: bytes.toString('base64'), format: 'flac' },
+            input_audio: { data: bytes.toString('base64'), format: mediaType === 'audio/mpeg' ? 'mp3' : 'flac' },
         };
     }
 }
@@ -308,6 +324,9 @@ const OPENROUTER_IMAGE_REASONS = [
 ] as const;
 
 export function openRouterClientError(capability: string, details: ProviderClientErrorDetails): HttpException {
+    if (capability === OPENROUTER_TRANSCRIPTION_CAPABILITY) {
+        process.stderr.write(`[openrouter-transcription] rejected status=${details.providerStatus} code=${JSON.stringify(details.providerCode ?? '')} reason=${JSON.stringify(details.providerReason ?? '')} message=${JSON.stringify(details.providerMessage ?? '')}\n`);
+    }
     if ([401, 403].includes(details.providerStatus)) {
         return new HttpException(
             {
@@ -321,10 +340,30 @@ export function openRouterClientError(capability: string, details: ProviderClien
         );
     }
     if (details.providerStatus === 402) {
+        // A model's upstream prepaid project can be exhausted while the
+        // OpenRouter account still has funds. Classify only this known,
+        // definitive rejection; do not expose the raw provider response.
+        if (!details.providerLimitSource && /prepayment credits are depleted/i.test(details.providerMessage ?? '')) {
+            return new HttpException({
+                code: 'PROVIDER_MODEL_BILLING_UNAVAILABLE',
+                message: 'The upstream provider for this model has depleted its prepaid credits. This request was rejected without a charge; use an available model or have the connection owner check the upstream billing setup.',
+                providerStatus: 402,
+                retrySafe: false,
+                charged: false,
+            }, 424);
+        }
+        const messages: Record<string, string> = {
+            openrouter_in_flight_budget: 'OpenRouter payment authorization is busy with other requests. Wait for them to settle before trying again.',
+            openrouter_key_limit: 'This OpenRouter connection has reached its spending limit. Its owner needs to raise or reset that limit.',
+            openrouter_credits: 'OpenRouter could not authorize this request within its available credit budget. Check the request size and the connection balance.',
+        };
+        const limitSource = details.providerLimitSource && messages[details.providerLimitSource]
+            ? details.providerLimitSource : undefined;
         return new HttpException(
             {
                 code: 'PROVIDER_ACCOUNT_UNAVAILABLE',
-                message: 'The OpenRouter provider account cannot accept paid requests.',
+                message: limitSource ? messages[limitSource] : 'OpenRouter declined payment authorization for this request. Check the connection balance and spending limits.',
+                ...(limitSource ? { providerLimitSource: limitSource } : {}),
                 providerStatus: details.providerStatus,
                 retrySafe: false,
                 charged: false,

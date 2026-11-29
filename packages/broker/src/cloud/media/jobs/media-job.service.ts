@@ -22,8 +22,8 @@ async function retryAudioJournalWrite<T>(write: () => Promise<T>): Promise<T> {
 }
 
 export interface MediaJobSubmission {
-  ownerId: string; environment: string; conversationId: string; packId: string;
-  invocationId: string; callId: string; operationId: string; submissionId: string;
+  ownerId: string; environment: string; conversationId?: string; packId?: string;
+  toolJobId?: string; invocationId?: string; callId: string; operationId: string; submissionId: string;
   provider: string; model: string; request: Record<string, unknown>; pricingSnapshot: Record<string, unknown>;
 }
 
@@ -79,12 +79,17 @@ export class MediaJobService {
   }
 
   async submit(input: MediaJobSubmission): Promise<MediaJob> {
-    for (const key of ['ownerId', 'environment', 'conversationId', 'packId', 'invocationId', 'callId', 'operationId', 'submissionId', 'provider', 'model'] as const) {
+    const requiredFields = ['ownerId', 'environment', 'callId', 'operationId', 'submissionId', 'provider', 'model'] as const;
+    for (const key of requiredFields) {
       if (typeof input[key] !== 'string' || !input[key].trim() || input[key].length > 200) throw new ConflictException(`Invalid media job ${key}`);
     }
+    if (input.toolJobId) {
+      if (input.packId || input.invocationId || !/^job_[A-Za-z0-9-]{8,80}$/.test(input.toolJobId)) throw new ConflictException('Invalid tool job context');
+    } else if (!input.packId || !input.invocationId || !input.conversationId) throw new ConflictException('Missing invocation context');
     const { request, ...fields } = input;
     const requestHash = mediaRequestHash({ request, model: input.model, provider: input.provider, operationId: input.operationId });
-    const key = { environment: input.environment, invocationId: input.invocationId, submissionId: input.submissionId };
+    const key = input.toolJobId ? { environment: input.environment, toolJobId: input.toolJobId, callId: input.callId }
+      : { environment: input.environment, invocationId: input.invocationId, submissionId: input.submissionId };
     const existing = await this.jobs.findOne(key).lean();
     if (existing) return this.replay(existing, input, requestHash);
     const jobId = `media_${randomUUID()}`;
@@ -103,9 +108,15 @@ export class MediaJobService {
   }
 
   private replay(job: MediaJob, input: MediaJobSubmission, hash: string): MediaJob {
-    if (job.ownerId !== input.ownerId || job.packId !== input.packId || job.conversationId !== input.conversationId
+    if (job.toolJobId !== input.toolJobId || job.ownerId !== input.ownerId || job.packId !== input.packId || job.conversationId !== input.conversationId
       || job.requestHash !== hash) throw new ConflictException('Submission ID already belongs to a different media request');
     return job;
+  }
+
+  /** True when this attachment is a finished output of a media job that belongs to the same tool job and owner. */
+  async toolJobOwnsAsset(ownerId: string, environment: string, toolJobId: string, attachmentId: string): Promise<boolean> {
+    if (!toolJobId || !attachmentId) return false;
+    return Boolean(await this.jobs.exists({ ownerId, environment, toolJobId, assetState: 'ready', assetIds: attachmentId }));
   }
 
   async get(ownerId: string, environment: string, jobId: string): Promise<MediaJob> {
@@ -153,7 +164,7 @@ export class MediaJobService {
       $nor: [{ providerState: 'succeeded', assetState: 'ready', deliveryState: 'pending' }],
       $or: [
         { billingState: { $ne: 'settled' } },
-        { providerState: 'succeeded', deliveryState: { $ne: 'delivered' } },
+          { providerState: 'succeeded', assetState: 'ready', deliveryState: { $ne: 'delivered' } },
         { providerState: { $in: ['queued', 'running', 'unknown'] } },
       ],
     }, {
@@ -174,7 +185,7 @@ export class MediaJobService {
           { providerState: { $in: ['queued', 'dispatching', 'running'] } },
           { providerState: 'unknown', providerRequestId: { $type: 'string' } },
           { providerState: { $in: ['succeeded', 'failed', 'cancelled'] }, billingState: { $ne: 'settled' } },
-          { providerState: 'succeeded', deliveryState: { $ne: 'delivered' } },
+          { providerState: 'succeeded', assetState: 'ready', deliveryState: { $ne: 'delivered' } },
         ] },
       ],
     }, { $set: { leaseToken: randomUUID(), leaseUntil: new Date(now.getTime() + MEDIA_JOB_LEASE_MS) }, $inc: { attempts: 1, revision: 1 } },
@@ -191,7 +202,7 @@ export class MediaJobService {
       { ownerId, environment, jobId, deadLetteredAt: { $exists: true } },
       {
         $set: { nextAttemptAt: new Date(), attempts: 0 },
-        $unset: { deadLetteredAt: 1, failureCode: 1, leaseToken: 1, leaseUntil: 1 },
+        $unset: { deadLetteredAt: 1, ...(current.assetState === 'failed' ? {} : { failureCode: 1 }), leaseToken: 1, leaseUntil: 1 },
         $inc: { revision: 1 },
       },
       { returnDocument: 'after' },
@@ -213,7 +224,9 @@ export class MediaJobService {
   async listRecoverableAssetDeadLetters(limit = 100): Promise<MediaJob[]> {
     return this.jobs.find({
       providerState: 'succeeded',
-      assetState: 'pending',
+      // Completed validation failures still need a terminal callback and settlement.
+      // Requeueing them cannot dispatch: their provider state remains succeeded.
+      $or: [{ assetState: 'pending' }, { assetState: 'failed', billingState: { $ne: 'settled' }, providerCostMicros: { $gte: 0 } }],
       deadLetteredAt: { $exists: true },
     }).sort({ deadLetteredAt: 1 }).limit(Math.max(1, Math.min(500, limit))).lean();
   }
@@ -225,7 +238,7 @@ export class MediaJobService {
    */
   async listTerminalizablePreDispatchDeadLetters(limit = 100): Promise<MediaJob[]> {
     return this.jobs.find({
-      provider: 'openrouter',
+      provider: { $in: ['openrouter', 'monid', 'wiro', 'runware'] },
       providerState: 'queued',
       providerRequestId: { $exists: false },
       billingState: { $ne: 'settled' },
@@ -237,7 +250,7 @@ export class MediaJobService {
     const evidence = { code: 'PRE_DISPATCH_RETRY_LIMIT_EXCEEDED', rejected: true };
     return this.jobs.findOneAndUpdate({
       ownerId, environment, jobId,
-      provider: 'openrouter',
+      provider: { $in: ['openrouter', 'monid', 'wiro', 'runware'] },
       providerState: 'queued',
       providerRequestId: { $exists: false },
       billingState: { $ne: 'settled' },
@@ -382,7 +395,7 @@ export class MediaJobService {
       if (JSON.stringify(job.assetIds) !== JSON.stringify(assetIds)) throw new ConflictException('Published media assets cannot be replaced');
       return Promise.resolve(job);
     }
-    return this.mutate(job, { assetIds, assetState: 'ready', deliveryDeadlineAt: new Date(Date.now() + 24 * 60 * 60_000) });
+    return this.mutate(job, { assetIds, assetState: 'ready', deliveryState: 'pending', deliveryDeadlineAt: new Date(Date.now() + 24 * 60 * 60_000) }, { failureCode: 1 });
   }
 
   assetFailed(job: MediaJob, failureCode: string): Promise<MediaJob> {

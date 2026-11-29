@@ -14,6 +14,7 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { createHash, randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
+import { probeOwnedMedia } from './probe-owned-media.js';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import type { Readable } from 'node:stream';
@@ -574,8 +575,9 @@ export class UploadsService {
             : input.kind === 'audio'
                 ? new Set(['audio/mpeg', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'audio/x-m4a'])
                 : input.kind === 'image'
-                    ? new Set(['image/webp', 'image/jpeg'])
-                    : new Set(['text/plain', 'text/vtt', 'application/json', 'application/x-subrip']);
+                    ? new Set(['image/webp', 'image/jpeg', 'image/png'])
+                    : new Set(['text/plain', 'text/vtt', 'application/json', 'application/x-subrip',
+                        'application/pdf', 'text/markdown', 'text/csv']);
         if (!allowed.has(input.mimeType)) throw new BadRequestException('Worker media type is unsupported');
         this.assertAllowedFileName(input.fileName);
         // Worker outputs are already bounded by the media job and owner storage
@@ -824,6 +826,107 @@ export class UploadsService {
         await this.finalizeDeletedRecords(deleted);
     }
 
+    /** Promote verified runtime uploads out of the ten-minute unfinished-upload lifecycle. */
+    async completeProviderResourceUploads(ownerId: string, batchId: string, uploadIds: string[]) {
+        if (!ownerId || !/^[A-Za-z0-9_-]{1,200}$/.test(batchId) || !Array.isArray(uploadIds)
+            || uploadIds.length < 1 || uploadIds.length > MAX_RUNTIME_UPLOAD_FILES
+            || new Set(uploadIds).size !== uploadIds.length
+            || uploadIds.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(id))) {
+            throw new BadRequestException('Invalid resource upload batch');
+        }
+        const filter = { ownerId, batchId, direction: 'outbound', uploadId: { $in: uploadIds } };
+        const owned = await this.uploadModel.countDocuments(filter);
+        if (owned !== uploadIds.length) throw new BadRequestException('Resource upload batch is unavailable');
+        // Existing completion verifies the R2 object's type, size, upload metadata and SHA-256.
+        await this.completeRuntimeUploads(ownerId, batchId, uploadIds);
+        const session = await this.uploadModel.db.startSession();
+        try {
+            await session.withTransaction(async () => {
+                const records = await this.uploadModel.find({ ...filter,
+                    status: { $in: ['uploaded', 'attached'] }, expiresAt: { $gt: new Date() } }).session(session);
+                if (records.length !== uploadIds.length) throw new BadRequestException('Resource upload batch changed');
+                let released = 0;
+                for (const record of records) {
+                    if (!record.sourceKey) {
+                        record.sourceKey = `broker:input:${record.attachmentId}`;
+                        record.expiresAt = new Date(Date.now() + 7 * 86400_000);
+                    }
+                    if (record.activeSlotHeld !== false) { record.activeSlotHeld = false; released++; }
+                    await record.save({ session });
+                }
+                if (released) await this.decrementUsage(ownerId, 0, released, false, session);
+            });
+        } finally { await session.endSession(); }
+        const records = await this.uploadModel.find(filter);
+        return { attachments: records.map(record => ({ attachmentId: record.attachmentId,
+            kind: record.kind as AttachmentKind, mimeType: record.mimeType, fileName: record.fileName,
+            size: record.size, sha256: record.sha256, expiresAt: record.expiresAt })) };
+    }
+
+    /** External handoff uses a fresh link, independent of local paths and media derivatives. */
+    async resolveProviderResource(ownerId: string, attachmentId: string, ttlSeconds: number) {
+        if (!ownerId || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,199}$/.test(attachmentId)
+            || !Number.isSafeInteger(ttlSeconds) || ttlSeconds < 60 || ttlSeconds > 86400) {
+            throw new BadRequestException('Invalid resource access request');
+        }
+        const record = await this.uploadModel.findOne({ ownerId, attachmentId,
+            status: { $in: ['uploaded', 'attached'] } });
+        if (!record) throw new BadRequestException('Resource is unavailable');
+        const expires = record.status === 'uploaded' || record.sourceKey?.startsWith('broker:');
+        const remaining = expires ? Math.floor((record.expiresAt.getTime() - Date.now()) / 1000) : ttlSeconds;
+        // Do not silently hand a provider a link shorter than the requested fetch window.
+        if (remaining < ttlSeconds) throw new BadRequestException('Resource expires before the provider access window');
+        const client = this.createS3Client();
+        try {
+            const url = await getSignedUrl(client,
+                new GetObjectCommand({ Bucket: this.env('R2_BUCKET'), Key: record.objectKey }),
+                { expiresIn: ttlSeconds });
+            return { attachmentId: record.attachmentId, kind: record.kind as AttachmentKind,
+                fileName: record.fileName, mimeType: record.mimeType, size: record.size,
+                sha256: record.sha256, expiresAt: new Date(Date.now() + ttlSeconds * 1000), url };
+        } finally { client.destroy(); }
+    }
+
+    async readProviderResource(ownerId: string, attachmentId: string, maxBytes: number): Promise<Buffer> {
+        if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 8_000_000) {
+            throw new BadRequestException('Resource byte delivery exceeds the request limit');
+        }
+        const record = await this.uploadModel.findOne({ ownerId, attachmentId,
+            status: { $in: ['uploaded', 'attached'] } });
+        if (!record || record.size < 1 || record.size > maxBytes || !/^[a-f0-9]{64}$/.test(record.sha256)
+            || ((record.status === 'uploaded' || record.sourceKey?.startsWith('broker:'))
+                && record.expiresAt.getTime() <= Date.now())) throw new BadRequestException('Resource is unavailable');
+        const client = this.createS3Client();
+        let body: import('@aws-sdk/client-s3').GetObjectCommandOutput['Body'];
+        try {
+            const object = await client.send(new GetObjectCommand({ Bucket: this.env('R2_BUCKET'), Key: record.objectKey }));
+            body = object.Body;
+            if (!body || Number(object.ContentLength) !== record.size) throw new BadRequestException('Resource size changed');
+            const chunks: Buffer[] = [];
+            let size = 0;
+            const hash = createHash('sha256');
+            for await (const chunk of body as AsyncIterable<Uint8Array>) {
+                const bytes = Buffer.from(chunk); size += bytes.length;
+                if (size > record.size || size > maxBytes) throw new BadRequestException('Resource exceeded its byte limit');
+                hash.update(bytes); chunks.push(bytes);
+            }
+            if (size !== record.size || hash.digest('hex') !== record.sha256) throw new BadRequestException('Resource checksum changed');
+            return Buffer.concat(chunks, size);
+        } finally {
+            if (body && 'destroy' in body && typeof body.destroy === 'function') body.destroy();
+            client.destroy();
+        }
+    }
+
+    async findProviderResource(ownerId: string, sourceKey: string) {
+        const record = await this.uploadModel.findOne({ ownerId, sourceKey,
+            status: { $in: ['uploaded', 'attached'] }, expiresAt: { $gt: new Date() } });
+        if (!record) return undefined;
+        return { attachmentId: record.attachmentId, kind: record.kind as AttachmentKind,
+            fileName: record.fileName, mimeType: record.mimeType, size: record.size,
+            sha256: record.sha256, expiresAt: record.expiresAt };
+    }
+
     async resolveRuntimeAttachment(ownerId: string, attachmentId: string): Promise<MediaAttachment | undefined> {
         const record = await this.uploadModel.findOne({
             ownerId,
@@ -831,6 +934,26 @@ export class UploadsService {
             status: { $in: ['uploaded', 'attached'] },
         });
         if (!record) return undefined;
+        // Library copies and ordinary uploads may not have worker derivatives.
+        // Verify their original bytes before using duration for a paid quote.
+        if (['audio', 'video'].includes(record.kind) && !record.mediaMetadata?.durationMs
+            && record.size > 0 && record.size <= 100 * 1024 * 1024 && /^[a-f0-9]{64}$/i.test(record.sha256 ?? '')) {
+            const client = this.createS3Client();
+            try {
+                const object = await client.send(new GetObjectCommand({ Bucket: this.env('R2_BUCKET'), Key: record.objectKey }));
+                if (object.Body && Number(object.ContentLength) === record.size) {
+                    const bytes = await object.Body.transformToByteArray();
+                    if (bytes.length === record.size && createHash('sha256').update(bytes).digest('hex') === record.sha256) {
+                        const durationMs = await probeOwnedMedia(bytes, record.kind);
+                        if (durationMs) {
+                            await this.uploadModel.updateOne({ _id: record._id, ownerId, sha256: record.sha256,
+                                'mediaMetadata.durationMs': { $exists: false } }, { $set: { 'mediaMetadata.durationMs': durationMs } }).exec();
+                            record.mediaMetadata = { ...record.mediaMetadata, durationMs };
+                        }
+                    }
+                }
+            } finally { client.destroy(); }
+        }
         const url = await getSignedUrl(
             this.createS3Client(),
             new GetObjectCommand({ Bucket: this.env('R2_BUCKET'), Key: record.objectKey }),

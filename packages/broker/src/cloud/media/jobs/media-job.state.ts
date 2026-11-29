@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 export type ProviderState = 'queued' | 'dispatching' | 'running' | 'succeeded' | 'failed' | 'unknown' | 'cancelled';
 export type AssetState = 'pending' | 'persisting' | 'ready' | 'failed';
 export type DeliveryState = 'pending' | 'delivered' | 'failed';
-export type CostSource = 'openrouter_usage' | 'account_tariff';
+/** Provider-reported usage (OpenRouter, Monid, Wiro) or a fixed account tariff (ElevenLabs). */
+export type CostSource = 'openrouter_usage' | 'monid_usage' | 'wiro_usage' | 'runware_usage' | 'account_tariff';
 
 const transitions: Record<ProviderState, readonly ProviderState[]> = {
   // A route can become incompatible between signed publication and dispatch.
@@ -52,6 +53,6 @@ export function pollDelayMs(sequence: number): number {
 
 export function validateCost(micros: number, source: CostSource, tariffVersion?: string): void {
   if (!Number.isSafeInteger(micros) || micros < 0) throw new Error('Authoritative cost must be nonnegative integer microdollars');
-  if (!['openrouter_usage', 'account_tariff'].includes(source)) throw new Error('Invalid cost source');
+  if (!['openrouter_usage', 'monid_usage', 'wiro_usage', 'runware_usage', 'account_tariff'].includes(source)) throw new Error('Invalid cost source');
   if (source === 'account_tariff' && !tariffVersion?.trim()) throw new Error('Account tariff version required');
 }

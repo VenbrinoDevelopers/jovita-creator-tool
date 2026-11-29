@@ -4,7 +4,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Model } from 'mongoose';
 import { Ajv } from 'ajv';
 import { SecretCryptoService } from '../security/secret-crypto.service.js';
-import type { UploadsService, MediaProcessingService, MiniappProviderCredentialService } from '../contracts/platform-ports.js';
+import type { UploadsService, MediaProcessingService, MiniappProviderCredentialService, ResourceStorage } from '../contracts/platform-ports.js';
+import { validateResourceSchema } from '@jovita-ai/runtime';
 import { ProviderOutcomeUnknownError, type CapabilityCallInput, type CapabilityCallResult } from '../contracts/capability.js';
 import { BrokerConnection, type BrokerExecutionDocument, type BrokerOperationDocument,
   type BrokerProviderProfileDocument, type BrokerProviderProfile } from '../catalog/broker-catalog.schema.js';
@@ -12,6 +13,8 @@ import { BuiltinOperationCatalog, type BuiltinOperationDefinition } from '../cat
 import { BrokerHttpTransport } from './broker-http-transport.js';
 import { BrokerArtifactService } from './broker-artifact.service.js';
 import { builtinExternalPlan, type RuntimeOperationPlan } from './broker-operation-plan.js';
+import { reportedProviderCostMicros } from './provider-cost.js';
+import { BrokerResourceHandoff, ProviderResourceInvalidError } from './broker-resource-handoff.js';
 
 const ajv = new Ajv({ allErrors: true, strict: true, removeAdditional: false });
 const RESULT_RETENTION_MS = 48 * 60 * 60 * 1000;
@@ -20,6 +23,7 @@ type BrokerExecutionResult = CapabilityCallResult & { artifactExpiresAt?: Date }
 /** Journals provider calls and resumes asynchronous work without resubmitting. */
 export class BrokerExecutionService {
   private readonly artifacts?: BrokerArtifactService;
+  private readonly resources?: BrokerResourceHandoff;
   constructor(
     private readonly executions: Model<BrokerExecutionDocument>,
     private readonly operations: Model<BrokerOperationDocument>,
@@ -30,8 +34,10 @@ export class BrokerExecutionService {
     _builtinCatalog?: BuiltinOperationCatalog,
     uploads?: UploadsService,
     processing?: MediaProcessingService,
+    resourceStorage?: ResourceStorage,
   ) {
     if (uploads && processing) this.artifacts = new BrokerArtifactService(transport, uploads, processing);
+    if (resourceStorage) this.resources = new BrokerResourceHandoff(resourceStorage, transport, processing);
   }
 
   async onModuleInit(): Promise<void> {
@@ -49,6 +55,10 @@ export class BrokerExecutionService {
     await this.executions.updateMany({ status: 'succeeded', encryptedResult: { $exists: true },
       resultExpiresAt: { $lte: new Date() } },
       { $unset: { encryptedResult: 1 } });
+    await this.executions.updateMany({ status: 'started', providerResultExpiresAt: { $lte: new Date() } },
+      { $set: { status: 'failed', errorCode: 'PROVIDER_RESULT_EXPIRED' } });
+    await this.executions.updateMany({ encryptedProviderResult: { $exists: true },
+      providerResultExpiresAt: { $lte: new Date() } }, { $unset: { encryptedProviderResult: 1 } });
   }
 
   async invokeBuiltin(input: CapabilityCallInput, definition: BuiltinOperationDefinition): Promise<CapabilityCallResult> {
@@ -72,7 +82,7 @@ export class BrokerExecutionService {
     const executionKey = `${input.invocationId}:${input.callId}`;
     const evidence = await this.executions.findOne({ executionKey, capabilityId: input.capability,
       packId: input.packId, environment: input.environment })
-      .select('+encryptedResult +encryptedCredential').lean();
+      .select('+encryptedResult +encryptedCredential +encryptedProviderResult').lean();
     if (!evidence) return { status: 'pending' };
     if (evidence.status === 'succeeded' && evidence.encryptedResult
       && (!evidence.resultExpiresAt || evidence.resultExpiresAt.getTime() > Date.now())) return { status: 'succeeded',
@@ -84,19 +94,24 @@ export class BrokerExecutionService {
       providerCostMicros: evidence.providerCostMicros ?? 0, quantity: evidence.quantity ?? 1,
       providerRequestId: evidence.providerRequestId };
     if (evidence.status === 'failed') return { status: 'failed', errorCode: evidence.errorCode ?? 'PROVIDER_REJECTED' };
-    if (!evidence.upstreamRunId || !evidence.encryptedCredential) return { status: 'pending' };
+    if ((!evidence.upstreamRunId || !evidence.encryptedCredential) && !evidence.encryptedProviderResult) return { status: 'pending' };
     let profile: BrokerProviderProfile;
     let operation: RuntimeOperationPlan;
     const creator = await this.operationFor(input.capability, input.packId);
-    if (!creator || !this.isAsync(creator)) return { status: 'pending' };
+    if (!creator || (!this.isAsync(creator) && !evidence.encryptedProviderResult)) return { status: 'pending' };
     profile = await this.requireProfile(creator.profileId);
     if (profile.status !== 'approved') return { status: 'pending' };
     operation = creator;
     const connection = { encryptedApiKey: evidence.encryptedCredential } as BrokerConnection;
     try {
+      if (evidence.encryptedProviderResult) {
+        const result = await this.finishExecution(executionKey, evidence.requestHash, operation,
+          this.savedProviderResult(evidence), evidence.ownerId);
+        return { status: 'succeeded', result };
+      }
       const result = await this.finishExecution(executionKey, evidence.requestHash, operation,
         await this.pollOperation(profile, connection, operation, evidence.upstreamRunId, undefined, true,
-          { ownerId: evidence.ownerId, executionKey }));
+          { ownerId: evidence.ownerId, executionKey }), evidence.ownerId);
       return { status: 'succeeded', result };
     } catch (error) {
       if (error instanceof ProviderOutcomeUnknownError) return { status: 'pending' };
@@ -113,6 +128,11 @@ export class BrokerExecutionService {
   async invokePlan(input: CapabilityCallInput, profile: BrokerProviderProfile,
     connection: BrokerConnection, operation: RuntimeOperationPlan): Promise<CapabilityCallResult> {
     const payload = input.payload ?? {};
+    const inputFiles = validateResourceSchema(operation.inputSchema, 'input');
+    const outputFiles = validateResourceSchema(operation.outputSchema, 'output');
+    if ((inputFiles || outputFiles) && (!this.resources || !input.ownerId)) {
+      throw new BadRequestException('Resource storage is unavailable for this operation');
+    }
     if (Buffer.byteLength(JSON.stringify(payload)) > operation.maxRequestBytes) throw new BadRequestException('Operation input is too large');
     this.validate(operation.inputSchema, payload, 'input');
     if (!input.invocationId || !input.callId) throw new BadRequestException('Invocation evidence is required');
@@ -124,7 +144,7 @@ export class BrokerExecutionService {
         packId: input.packId, environment: input.environment, ownerId: input.ownerId, status: 'started' });
     } catch (error) {
       if (!(error && typeof error === 'object' && 'code' in error && error.code === 11000)) throw error;
-      const existing = await this.executions.findOne({ executionKey }).select('+encryptedResult +encryptedCredential').lean();
+      const existing = await this.executions.findOne({ executionKey }).select('+encryptedResult +encryptedCredential +encryptedProviderResult').lean();
       if (!existing || existing.requestHash !== requestHash
         || (existing.capabilityId && existing.capabilityId !== input.capability)
         || (existing.packId && existing.packId !== input.packId)
@@ -143,6 +163,11 @@ export class BrokerExecutionService {
         throw new ProviderOutcomeUnknownError('Prior provider result has expired; this call cannot be resubmitted');
       }
       if (existing.status === 'failed') throw new BadGatewayException({ code: existing.errorCode ?? 'PROVIDER_REJECTED', message: 'Provider call previously failed' });
+      if (existing.encryptedProviderResult) {
+        try { return await this.finishExecution(executionKey, requestHash, operation,
+          this.savedProviderResult(existing), input.ownerId); }
+        catch (error) { if (error instanceof HttpException) await this.recordFailure(executionKey, error); throw error; }
+      }
       if (!existing.upstreamRunId || !this.isAsync(operation)) {
         throw new ProviderOutcomeUnknownError('Provider outcome is pending; this call cannot be resubmitted');
       }
@@ -150,7 +175,7 @@ export class BrokerExecutionService {
         return await this.finishExecution(executionKey, requestHash, operation,
           await this.pollOperation(profile, existing.encryptedCredential
             ? { ...connection, encryptedApiKey: existing.encryptedCredential } : connection,
-          operation, existing.upstreamRunId, undefined, false, { ownerId: input.ownerId, executionKey }));
+          operation, existing.upstreamRunId, undefined, false, { ownerId: input.ownerId, executionKey }), input.ownerId);
       } catch (error) {
         if (error instanceof HttpException) await this.recordFailure(executionKey, error);
         throw error;
@@ -158,7 +183,7 @@ export class BrokerExecutionService {
     }
     try {
       const result = await this.executeOperation(profile, connection, operation, payload, executionKey, input.ownerId);
-      return await this.finishExecution(executionKey, requestHash, operation, result);
+      return await this.finishExecution(executionKey, requestHash, operation, result, input.ownerId);
     } catch (error) {
       if (error instanceof ProviderOutcomeUnknownError) throw error;
       if (error instanceof HttpException) {
@@ -178,7 +203,36 @@ export class BrokerExecutionService {
   }
 
   private async finishExecution(executionKey: string, requestHash: string, operation: RuntimeOperationPlan,
-    result: BrokerExecutionResult): Promise<CapabilityCallResult> {
+    result: BrokerExecutionResult, ownerId?: string): Promise<CapabilityCallResult> {
+    const resourceOutputs = validateResourceSchema(operation.outputSchema, 'output') > 0;
+    if (resourceOutputs) {
+      this.validate(operation.outputSchema, result.result, 'output');
+      if (Buffer.byteLength(JSON.stringify(result.result)) > operation.maxResponseBytes) {
+        throw new BadGatewayException('Provider result exceeded its limit');
+      }
+      // Persist the exact successful response before downloading any file. A
+      // storage/network failure can then resume delivery without paid resubmission.
+      await this.executions.updateOne({ executionKey, requestHash, status: 'started',
+        encryptedProviderResult: { $exists: false } }, { $set: {
+          encryptedProviderResult: this.crypto.encrypt(JSON.stringify(result)),
+          providerResultExpiresAt: new Date(Date.now() + RESULT_RETENTION_MS) } });
+      try {
+        const saved = await this.executions.findOne({ executionKey, requestHash }).select('+encryptedProviderResult').lean();
+        if (!saved?.encryptedProviderResult || !this.resources || !ownerId) throw new Error('Resource delivery is unavailable');
+        result = this.savedProviderResult(saved);
+        let resourceExpiry = Number.POSITIVE_INFINITY;
+        const output = await this.resources.persistOutputs(operation.outputSchema, result.result, ownerId, executionKey,
+          stored => { resourceExpiry = Math.min(resourceExpiry, new Date(stored.expiresAt).getTime()); });
+        result = { ...result, result: output, ...(Number.isFinite(resourceExpiry)
+          ? { artifactExpiresAt: new Date(resourceExpiry) } : {}) };
+      } catch (error) {
+        if (error instanceof ProviderResourceInvalidError) {
+          await this.recordFailure(executionKey, error);
+          throw error;
+        }
+        throw new ProviderOutcomeUnknownError('Provider completed; resource delivery needs recovery', error);
+      }
+    }
     this.validate(operation.outputSchema, result.result, 'output');
     if (Buffer.byteLength(JSON.stringify(result.result)) > operation.maxResponseBytes) {
       throw new BadGatewayException('Provider result exceeded its limit');
@@ -195,7 +249,8 @@ export class BrokerExecutionService {
         resultExpiresAt,
         providerCostMicros: result.providerCostMicros, quantity: result.quantity,
         providerRequestId: result.providerRequestId },
-      $unset: { encryptedCredential: 1, artifactLeaseToken: 1, artifactLeaseUntil: 1 } });
+      $unset: { encryptedCredential: 1, encryptedProviderResult: 1, providerResultExpiresAt: 1,
+        artifactLeaseToken: 1, artifactLeaseUntil: 1 } });
     if (journal.modifiedCount !== 1) {
       const saved = await this.executions.findOne({ executionKey, requestHash, status: 'succeeded' })
         .select('+encryptedResult').lean();
@@ -206,7 +261,7 @@ export class BrokerExecutionService {
       throw new ProviderOutcomeUnknownError('Provider succeeded but execution evidence could not be recorded');
     }
     const { artifactExpiresAt: _retention, ...publicResult } = result;
-    return { ...publicResult, ...(result.artifactExpiresAt
+    return { ...publicResult, ...(result.artifactExpiresAt || resourceOutputs
       ? { resultExpiresAt: resultExpiresAt.toISOString() } : {}) };
   }
 
@@ -214,11 +269,23 @@ export class BrokerExecutionService {
     return operation.executionKind === 'http-poll';
   }
 
+  private savedProviderResult(evidence: { encryptedProviderResult?: string; providerResultExpiresAt?: Date }): BrokerExecutionResult {
+    if (!evidence.encryptedProviderResult || !evidence.providerResultExpiresAt
+      || new Date(evidence.providerResultExpiresAt).getTime() <= Date.now()) {
+      throw new ProviderResourceInvalidError('Saved provider resource response expired; this call cannot be resubmitted');
+    }
+    const result = JSON.parse(this.crypto.decrypt(evidence.encryptedProviderResult));
+    if (result.artifactExpiresAt) result.artifactExpiresAt = new Date(result.artifactExpiresAt);
+    return result;
+  }
+
   async executeOperation(profile: BrokerProviderProfile, connection: BrokerConnection,
     operation: RuntimeOperationPlan, payload: Record<string, unknown>, executionKey?: string,
     ownerId?: string): Promise<BrokerExecutionResult> {
+    const providerPayload = this.resources
+      ? await this.resources.prepareInput(operation, payload, ownerId, profile.timeoutMs) : payload;
     if (this.isAsync(operation)) {
-      const submitted = await this.transport.providerRequest(profile, connection, operation, payload);
+      const submitted = await this.transport.providerRequest(profile, connection, operation, providerPayload);
       const poll = operation.poll!;
       const jobId = this.transport.readField(submitted, poll.jobIdField);
       if (typeof jobId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(jobId)) {
@@ -236,7 +303,7 @@ export class BrokerExecutionService {
       return this.pollOperation(profile, connection, operation, jobId, submitted, false,
         { ownerId, executionKey });
     }
-    const response = await this.transport.providerRequest(profile, connection, operation, payload);
+    const response = await this.transport.providerRequest(profile, connection, operation, providerPayload);
     const media = operation.mediaPreset ? response as { __brokerResult: unknown; __brokerRequestId?: string } : undefined;
     const output = media ? media.__brokerResult : response;
     const result = operation.responseField ? this.transport.readField(output, operation.responseField) : output;
@@ -279,10 +346,7 @@ export class BrokerExecutionService {
           ? { ...row, noResult: true } : poll.resultField ? this.transport.readField(state, poll.resultField)
             : operation.responseField ? this.transport.readField(state, operation.responseField) : state;
       if (result === undefined) throw new ProviderOutcomeUnknownError('Provider completed without the declared result');
-      const reported = (row.billing as Record<string, unknown> | undefined)?.reportedCost as Record<string, unknown> | undefined;
-      const costValue = Number(reported?.value ?? 0);
-      const cost = Number.isFinite(costValue) && costValue >= 0
-        ? reported?.unit === 'MICRO_DOLLAR' ? Math.ceil(costValue) : Math.ceil(costValue * 1_000_000) : 0;
+      const cost = reportedProviderCostMicros(row);
       const count = Number(row.resultCount);
       const quantity = noResult ? 0
         : operation.capabilityId.startsWith('creator.') ? 1
@@ -295,7 +359,7 @@ export class BrokerExecutionService {
       if (terminal) return terminal;
     }
     const pollOperation = { ...operation, executionKind: 'http-json' as const,
-      method: 'GET', path: poll.path, queryFields: [] };
+      method: 'GET', path: poll.path, queryFields: [], requestMapping: undefined, mediaPreset: undefined };
     for (let attempt = 0; attempt < (singleAttempt ? 1 : poll.maxAttempts); attempt += 1) {
       if (deadline - Date.now() < poll.intervalMs + 1_000) break;
       if (attempt > 0) await delay(poll.intervalMs);

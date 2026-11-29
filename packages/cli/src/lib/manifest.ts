@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { validateResourceSchema } from '@jovita-ai/runtime';
 import type {
   BrokerOperation,
   JovitaActivityPhaseV1,
@@ -239,7 +240,8 @@ export function validateBrokerDeclaration(config: ServiceConfig, errors: Manifes
   if (containsCredentialField(row)) {
     errors.push({ field: 'broker', message: 'credentials and credential fields belong in saved connections' });
   }
-  if (Object.keys(row).some((key) => key !== 'providers') || !Array.isArray(row.providers)
+  if (Object.keys(row).some((key) => !['providers', 'resourceProtocolVersion'].includes(key))
+    || (row.resourceProtocolVersion !== undefined && row.resourceProtocolVersion !== 1) || !Array.isArray(row.providers)
     || row.providers.length < 1 || row.providers.length > 10) {
     errors.push({ field: 'broker.providers', message: 'declare 1 to 10 providers without credentials' });
     return;
@@ -297,6 +299,13 @@ export function validateBrokerDeclaration(config: ServiceConfig, errors: Manifes
         errors.push({ field: operationPath, message: 'invalid operation definition; keys are not permitted' });
       }
       if (!referenced.has(ref)) errors.push({ field: operationPath, message: `add ${ref} to a runtime operation's capabilities` });
+      try {
+        const count = validateResourceSchema(operation.inputSchema, 'input')
+          + validateResourceSchema(operation.outputSchema, 'output');
+        if (count && row.resourceProtocolVersion !== 1) throw new Error('Resource protocol feature is required');
+      } catch {
+        errors.push({ field: operationPath, message: 'declare valid file inputs and outputs at explicit schema properties or array items' });
+      }
       if (operation.executionKind === 'http-poll') {
         const poll = operation.poll && typeof operation.poll === 'object' && !Array.isArray(operation.poll)
           ? operation.poll as Record<string, unknown> : {};

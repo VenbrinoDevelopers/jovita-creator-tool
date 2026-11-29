@@ -57,7 +57,11 @@ export class BrokerOperation {
 export type BrokerOperationDocument = HydratedDocument<BrokerOperation>;
 export const BrokerOperationSchema = SchemaFactory.createForClass(BrokerOperation);
 BrokerOperationSchema.index({ profileId: 1, operationId: 1, version: 1 }, { unique: true });
-BrokerOperationSchema.index({ manifestAliases: 1 }, { unique: true, sparse: true });
+// Empty alias arrays still occupy an undefined key in a sparse unique index.
+// Index only operations that have at least one actual alias.
+BrokerOperationSchema.index({ manifestAliases: 1 }, {
+  unique: true, partialFilterExpression: { manifestAliases: { $type: 'string' } },
+});
 
 @Schema({ collection: 'broker_connections', timestamps: true })
 export class BrokerConnection {
@@ -96,6 +100,9 @@ export class BrokerExecution {
   @Prop({ type: String, required: true }) requestHash!: string;
   @Prop({ type: String, required: true, enum: ['started', 'succeeded', 'failed'] }) status!: 'started' | 'succeeded' | 'failed';
   @Prop({ type: String, select: false }) encryptedResult?: string;
+  // Saved before resource ingestion: storage recovery must not rerun a paid provider request.
+  @Prop({ type: String, select: false }) encryptedProviderResult?: string;
+  @Prop({ type: Date }) providerResultExpiresAt?: Date;
   @Prop({ type: Date, index: true }) resultExpiresAt?: Date;
   @Prop({ type: Number }) providerCostMicros?: number;
   @Prop({ type: Number }) quantity?: number;

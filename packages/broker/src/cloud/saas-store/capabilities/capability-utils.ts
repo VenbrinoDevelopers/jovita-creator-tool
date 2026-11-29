@@ -31,6 +31,7 @@ export type ProviderClientErrorDetails = {
     providerMessage?: string;
     providerCode?: string;
     providerReason?: string;
+    providerLimitSource?: string;
 };
 
 type ProviderRequestInit = RequestInit & { dispatcher?: Dispatcher };
@@ -216,8 +217,11 @@ async function parseProviderJsonResponse(
             providerCode,
             providerMessage,
         );
+        const providerLimitSource = ['openrouter_in_flight_budget', 'openrouter_key_limit', 'openrouter_credits']
+            .includes(String(providerMetadata.limit_source)) ? String(providerMetadata.limit_source) : undefined;
         const providerDetails: ProviderClientErrorDetails = {
             providerStatus: response.status,
+            ...(providerLimitSource ? { providerLimitSource } : {}),
             ...(providerMessage ? { providerMessage } : {}),
             ...(providerCode ? { providerCode } : {}),
             ...(providerReason ? { providerReason } : {}),

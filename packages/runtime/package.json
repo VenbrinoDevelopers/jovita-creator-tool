@@ -27,10 +27,11 @@
     "index.d.ts",
     "remix.js",
     "remix-input.js",
-    "resources.js"
+    "resources.js",
+    "resource-handoff.js"
   ],
   "scripts": {
     "build": "node --check index.js",
-    "test": "node --test index.test.mjs remix.test.mjs resources.test.mjs"
+    "test": "node --test index.test.mjs remix.test.mjs resources.test.mjs resource-handoff.test.mjs"
   }
 }

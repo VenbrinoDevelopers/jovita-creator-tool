@@ -1,5 +1,6 @@
-import { capabilityContext, invokeCapability, stableCallId, ResourceStore } from '@jovita-ai/runtime';
-import { validateValue, type Schema, type InputOf, type OutputOf } from './schema.js';
+import { capabilityContext, invokeCapability, stableCallId, ResourceStore, prepareResourceInputs,
+  resourceFromAttachment, resourceReference, uploadResource, downloadResource } from '@jovita-ai/runtime';
+import { validateValue, schemaJson, type Schema, type InputOf, type OutputOf } from './schema.js';
 import { ApiOperation } from './provider.js';
 import type { JovitaActivitySpecV1 } from './contracts.js';
 import { builtinReferences, type BuiltinProviderClient } from '@jovita-ai/provider-catalog';
@@ -19,6 +20,8 @@ export class ToolContext {
   private invocationId?: Promise<string>;
   readonly providers: BuiltinProviderClient;
   readonly resources: ResourceStore;
+  readonly files = { fromAttachment: resourceFromAttachment, reference: resourceReference,
+    upload: uploadResource, download: downloadResource };
   private readonly grants?: Map<string, number>;
   constructor(readonly appId: string, readonly toolId: string,
     uses?: ToolOptions['uses']) {
@@ -33,6 +36,10 @@ export class ToolContext {
   async call<I extends Schema, O extends Schema>(operation: ApiOperation<I, O>, input: InputOf<I>): Promise<OutputOf<O>>;
   async call<T>(capability: string, input: Record<string, unknown>): Promise<T>;
   async call(operation: ApiOperation | string, input: Record<string, unknown>): Promise<unknown> {
+    if (typeof operation !== 'string') {
+      input = await prepareResourceInputs(schemaJson(operation.definition.input), input);
+      validateValue(operation.definition.input, input, 'Provider input');
+    }
     const reference = typeof operation === 'string' ? operation : operation.reference(this.appId);
     const ordinal = this.ordinals.get(reference) ?? 0;
     if (this.grants && !this.grants.has(reference)) {

@@ -5,8 +5,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Model } from 'mongoose';
 import { Cron } from '@nestjs/schedule';
 import { SecretCryptoService } from '../security/secret-crypto.service.js';
-import { ADMIN_CREDENTIALS, ARTIFACT_UPLOADS, MEDIA_PROCESSING,
-  type UploadsService, type MediaProcessingService,
+import { ADMIN_CREDENTIALS, ARTIFACT_UPLOADS, MEDIA_PROCESSING, RESOURCE_STORAGE,
+  type UploadsService, type MediaProcessingService, type ResourceStorage,
   type MiniappProviderCredentialService } from '../contracts/platform-ports.js';
 import type { CapabilityCallInput, CapabilityCallResult } from '../contracts/capability.js';
 import { BrokerConnection, type BrokerConnectionDocument, BrokerOperation, type BrokerOperationDocument,
@@ -16,6 +16,7 @@ import { BrokerHttpTransport } from '../operations/broker-http-transport.js';
 import { BrokerExecutionService } from '../operations/broker-execution.service.js';
 import { BuiltinOperationCatalog, type BuiltinOperationDefinition } from './builtin-operation.catalog.js';
 import { BrokerCatalogRules, SAFE_ID, SAFE_PATH } from './broker-catalog.rules.js';
+import { validateResourceSchema } from '@jovita-ai/runtime';
 
 const plain = (value: unknown): unknown => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 
@@ -35,10 +36,11 @@ export class BrokerCatalogService implements OnModuleInit {
     @Optional() builtinCatalog?: BuiltinOperationCatalog,
     @Optional() @Inject(ARTIFACT_UPLOADS) uploads?: UploadsService,
     @Optional() @Inject(MEDIA_PROCESSING) processing?: MediaProcessingService,
+    @Optional() @Inject(RESOURCE_STORAGE) resourceStorage?: ResourceStorage,
   ) {
     this.transport = new BrokerHttpTransport(crypto);
     this.execution = new BrokerExecutionService(executions, operations, profiles, crypto,
-      this.transport, adminCredentials, builtinCatalog, uploads, processing);
+      this.transport, adminCredentials, builtinCatalog, uploads, processing, resourceStorage);
   }
 
   async onModuleInit(): Promise<void> { await this.execution.onModuleInit(); }
@@ -64,12 +66,25 @@ export class BrokerCatalogService implements OnModuleInit {
   /** Import public declarations from a creator bundle. Re-uploading identical versions is safe. */
   async importManifest(creatorId: string, packId: string, raw: unknown, capabilities: unknown) {
     if (!/^[a-f0-9]{24}$/.test(creatorId) || !SAFE_ID.test(packId)) throw new BadRequestException('Invalid creator or tool ID');
-    const declaration = this.rules.objectWithKeys(raw, ['providers'], 'broker');
+    const declaration = this.rules.objectWithKeys(raw, ['providers', 'resourceProtocolVersion'], 'broker');
+    if (declaration.resourceProtocolVersion !== undefined && declaration.resourceProtocolVersion !== 1) {
+      throw new BadRequestException('Unsupported resource protocol version');
+    }
     if (this.rules.containsCredentialField(declaration)) {
       throw new BadRequestException('Credentials belong in saved connections, not broker declarations');
     }
     if (!Array.isArray(declaration.providers) || !declaration.providers.length || declaration.providers.length > 10) {
       throw new BadRequestException('broker.providers must contain 1 to 10 providers');
+    }
+    for (const provider of declaration.providers) {
+      for (const operation of Array.isArray(provider?.operations) ? provider.operations : []) {
+        let resources: number;
+        try { resources = validateResourceSchema(operation.inputSchema, 'input') + validateResourceSchema(operation.outputSchema, 'output'); }
+        catch { throw new BadRequestException('Invalid resource schema'); }
+        if (resources && declaration.resourceProtocolVersion !== 1) {
+          throw new BadRequestException('This bundle requires resource protocol version 1');
+        }
+      }
     }
     if (!Array.isArray(capabilities) || !capabilities.every(value => typeof value === 'string')) {
       throw new BadRequestException('Manifest capabilities are invalid');
@@ -249,7 +264,8 @@ export class BrokerCatalogService implements OnModuleInit {
       throw new BadRequestException(`Buyer price must be at least ${minimumBuyerCredits} credits so creator earnings are representable`);
     }
     const maxRequestBytes = this.rules.limit(body.maxRequestBytes, 1,
-      mediaPreset ? 8_000_000 : 524_288, mediaPreset ? 8_000_000 : 32_768);
+      mediaPreset || validateResourceSchema(inputSchema, 'input') ? 8_000_000 : 524_288,
+      mediaPreset ? 8_000_000 : 32_768);
     const maxResponseBytes = this.rules.limit(body.maxResponseBytes, 1, 10_485_760, 1_048_576);
     const capabilityId = `creator.${profile.profileId}.${operationId}.v${version}`;
     return this.operations.create({ capabilityId, profileId: profile.profileId, creatorId, operationId,

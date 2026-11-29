@@ -14,6 +14,19 @@ async function main() {
   app.use(json({ limit: '12mb' }));
   app.enableShutdownHooks();
   await app.listen(Number(process.env.BROKER_PORT ?? 19091), process.env.BROKER_HOST ?? '127.0.0.1');
+  const url = await app.getUrl();
+  process.stdout.write(`${String.raw`
+       .------.
+      /  o  o \
+     |    ^    |    JOVITA BROKER
+      \  \_/  /
+       '------'
+`}
+  Ready    ${url}
+  Health   ${new URL('/health', url)}
+  Stop     Ctrl+C
+
+`);
 }
 
 void main().catch(error => { process.stderr.write(`${String(error)}\n`); process.exitCode = 1; });

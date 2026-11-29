@@ -127,7 +127,13 @@ export class BuiltinOperationEngine implements OnModuleInit {
 
   credentialOnlyProviders() {
     return [{ providerId: 'elevenlabs', credentialSource: 'admin' as const,
-      credentialScope: 'pack' as const, credentialFields }];
+      credentialScope: 'pack' as const, credentialFields },
+      { providerId: 'monid', credentialSource: 'admin' as const, credentialScope: 'pack' as const, credentialFields },
+      { providerId: 'pexels', credentialSource: 'admin' as const, credentialScope: 'pack' as const, credentialFields },
+      { providerId: 'pixabay', credentialSource: 'admin' as const, credentialScope: 'pack' as const, credentialFields },
+      { providerId: 'wiro', credentialSource: 'admin' as const, credentialScope: 'pack' as const, credentialFields },
+      { providerId: 'runware', credentialSource: 'admin' as const, credentialScope: 'pack' as const, credentialFields },
+      { providerId: 'openai', credentialSource: 'admin' as const, credentialScope: 'environment' as const, credentialFields }];
   }
 
   async testCredential(

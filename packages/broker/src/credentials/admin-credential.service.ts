@@ -138,6 +138,11 @@ export class MiniappProviderCredentialService {
     return (await this.resolveForTest(environment, packId, providerId)).config;
   }
 
+  /** A developer's own provider key, saved on the creator platform (unit-priced tools run on it). */
+  async resolveCreator(environment: string, creatorId: string, providerId: string): Promise<Record<string, unknown>> {
+    return (await this.resolveForTest(environment, this.creatorPackId(creatorId), providerId)).config;
+  }
+
   async resolveEnvironment(environment: string, providerId: string): Promise<Record<string, unknown>> {
     return (await this.resolveForTest(
       environment,

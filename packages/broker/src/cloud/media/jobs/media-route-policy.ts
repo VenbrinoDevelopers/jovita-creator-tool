@@ -15,7 +15,6 @@ export const VIDEO_ROUTE_MODELS = {
 export const ADVANCED_VIDEO_MODELS = {
   remix: 'runway/aleph-2',
   extend: 'bytedance/seedance-2.5',
-  lipSync: 'heygen/avatar-iv',
 } as const;
 const VIDEO_ROUTE_DURATIONS: Readonly<Record<string, readonly number[]>> = {
   'bytedance/seedance-2.0-mini': [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
@@ -27,7 +26,8 @@ const VIDEO_ROUTE_DURATIONS: Readonly<Record<string, readonly number[]>> = {
   'minimax/hailuo-3-max': [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
 };
 export const SPEECH_ROUTE_MODELS = {
-  fast: 'microsoft/mai-voice-2-flash', auto: 'microsoft/mai-voice-2', pro: 'minimax/speech-2.8-hd',
+  // Pro moved off MiniMax Speech 2.8 HD (BYOK-only on OpenRouter since Nov 2026) to ElevenLabs v3 (28 Nov 2026).
+  fast: 'microsoft/mai-voice-2-flash', auto: 'microsoft/mai-voice-2', pro: 'elevenlabs/eleven-v3',
 } as const;
 export const MEDIA_MODELS = {
   dialogueAuto: 'fish-audio/s2.1-pro',
@@ -42,9 +42,9 @@ export const PRESET_VOICES = {
   valeria: { providerId: 'es-MX-Valeria:MAI-Voice-2', profiles: ['fast', 'auto'], language: 'es-MX', accent: 'Mexican Spanish' },
   soleil: { providerId: 'fr-FR-Soleil:MAI-Voice-2', profiles: ['fast', 'auto'], language: 'fr-FR', accent: 'French' },
   klaus: { providerId: 'de-DE-Klaus:MAI-Voice-2', profiles: ['fast', 'auto'], language: 'de-DE', accent: 'German' },
-  narrator: { providerId: 'English_expressive_narrator', profiles: ['pro'], language: 'en', accent: 'English, region unspecified' },
-  calm: { providerId: 'English_CalmWoman', profiles: ['pro'], language: 'en', accent: 'English, region unspecified' },
-  storyteller: { providerId: 'English_CaptivatingStoryteller', profiles: ['pro'], language: 'en', accent: 'English, region unspecified' },
+  narrator: { providerId: 'george', profiles: ['pro'], language: 'en', accent: 'English, region unspecified' },
+  calm: { providerId: 'sarah', profiles: ['pro'], language: 'en', accent: 'English, region unspecified' },
+  storyteller: { providerId: 'brian', profiles: ['pro'], language: 'en', accent: 'English, region unspecified' },
 } as const;
 
 export function curatedVoices() {
@@ -226,13 +226,15 @@ export function compileMediaJob(input: {
   profile(input.profile);
   if (input.studio !== 'video-studio' && (input.profile === 'hd' || input.profile === 'ultra')) throw new Error('Invalid media profile');
   if (input.studio === 'video-studio') {
-    const allowed = ['generate', 'animate', 'transition', 'extend', 'remix', 'lip-sync'];
+    // Lip-sync ran on HeyGen Avatar IV; HeyGen was removed (23 Nov 2026). Talking videos are the Talking Avatars tool (Wan 2.7 on Monid).
+    if (input.operation === 'lip-sync') throw new Error('Lip-sync moved to the Talking Avatars tool');
+    const allowed = ['generate', 'animate', 'transition', 'extend', 'remix'];
     if (!allowed.includes(input.operation)) throw new Error('This exact video operation is not qualified');
     only(input.request, ['schema_version', 'prompt', 'duration', 'resolution', 'aspect_ratio', 'count', 'audio', 'dialogue', 'first_frame', 'last_frame', 'image_references', 'video_reference', 'source_video', 'source_image', 'source_audio', 'keyframes', 'additional_duration', 'audio_mode', 'output_format', 'real_person_consent', 'pricing_preview', 'reference_appearance', 'character_route', 'seedance_risk_acknowledged']);
     const promptText = text(input.request.prompt, 'prompt', 10000);
     const count = integer(input.request.count ?? 1, 1, 4, 'count');
     if (input.request.output_format !== undefined && input.request.output_format !== 'mp4') throw new Error('Video Studio currently delivers MP4');
-    if (['extend', 'remix', 'lip-sync'].includes(input.operation)) {
+    if (['extend', 'remix'].includes(input.operation)) {
       if (input.request.reference_appearance !== undefined || input.request.character_route !== undefined
         || input.request.seedance_risk_acknowledged !== undefined) {
         throw new Error('Character reference routing is not valid for this editing operation');
@@ -245,12 +247,7 @@ export function compileMediaJob(input: {
         || input.request.video_reference !== undefined) {
         throw new Error('Frame and guide references are not supported for this editing operation');
       }
-      if (input.operation === 'lip-sync') {
-        if (input.request.source_video !== undefined || input.request.keyframes !== undefined
-          || input.request.additional_duration !== undefined || input.request.audio_mode !== undefined) {
-          throw new Error('Video source and editing controls are not valid for lip-sync');
-        }
-      } else if (input.request.source_image !== undefined || input.request.source_audio !== undefined
+      if (input.request.source_image !== undefined || input.request.source_audio !== undefined
         || (input.operation !== 'remix' && input.request.keyframes !== undefined)
         || (input.operation !== 'extend' && (input.request.additional_duration !== undefined || input.request.audio_mode !== undefined))) {
         throw new Error('Unsupported fields for this video editing operation');
@@ -276,7 +273,7 @@ export function compileMediaJob(input: {
           ...(input.request.real_person_consent === true ? { real_person_consent: true } : {}),
         } };
       }
-      if (input.operation === 'extend') {
+      {
         const additionalDuration = integer(input.request.additional_duration ?? 6, 4, 15, 'additional duration');
         const audioMode = String(input.request.audio_mode ?? 'preserve');
         if (!['preserve', 'generate', 'silent'].includes(audioMode)) throw new Error('Invalid extension audio mode');
@@ -287,13 +284,6 @@ export function compileMediaJob(input: {
           audio_mode: audioMode, generate_audio: audioMode === 'generate', output_format: 'mp4',
         } };
       }
-      if (input.request.real_person_consent !== true) throw new Error('Real-person consent is required for lip-sync');
-      const model = ADVANCED_VIDEO_MODELS.lipSync;
-      return { provider: 'openrouter', model, kind: 'video', routeId: `video-studio:lip-sync:auto:${model}`, request: {
-        schema_version: '1', model, prompt: promptText, count: 1, output_format: 'mp4', real_person_consent: true,
-        source_image_attachment_id: text(input.request.source_image, 'source portrait', 200),
-        source_audio_attachment_id: text(input.request.source_audio, 'source audio', 200),
-      } };
     }
     if (input.request.source_video !== undefined || input.request.source_image !== undefined
       || input.request.source_audio !== undefined || input.request.keyframes !== undefined

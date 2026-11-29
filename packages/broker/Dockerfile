@@ -11,6 +11,7 @@ COPY packages/cli/package.json packages/cli/package.json
 COPY packages/broker/package.json packages/broker/package.json
 RUN npm ci --ignore-scripts
 COPY packages/provider-catalog packages/provider-catalog
+COPY packages/runtime packages/runtime
 COPY packages/broker packages/broker
 RUN npm run build -w @jovita-ai/provider-catalog && npm run build -w @jovita-ai/broker
 USER node

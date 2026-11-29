@@ -137,6 +137,7 @@ export interface SaaSPackManifest {
     }>;
     /** Public creator API declarations from a signed .jov bundle; never contains credentials. */
     broker?: {
+        resourceProtocolVersion?: 1;
         providers: Array<{
             id: string; name: string; summary: string; docsUrl: string; category: string;
             baseUrl: string; authMethod: 'bearer' | 'header'; authHeader?: string; timeoutMs?: number;

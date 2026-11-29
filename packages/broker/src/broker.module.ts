@@ -1,3 +1,9 @@
+import { ToolImageProviderService } from './tools/tool-image-provider.service.js';
+import { ToolMonidService } from './tools/tool-monid.service.js';
+import { ToolStockService } from './tools/tool-stock.service.js';
+import { ToolComputeController } from './tools/tool-compute.controller.js';
+import { ToolComputeService } from './tools/tool-compute.service.js';
+import { TOOL_COMPUTE_MODEL, ToolComputeSchema } from './tools/tool-compute.schema.js';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { ScheduleModule } from '@nestjs/schedule';
@@ -31,9 +37,10 @@ import { BuiltinOperationEngine } from './operations/builtin-operation.engine.js
 import { BrokerOperationRouter } from './operations/broker-operation.router.js';
 import { BrokerHealthController, BrokerController } from './broker.controller.js';
 import { BrokerAuthGuard } from './internal-auth.guard.js';
+import { BrokerResourceController } from './resource.controller.js';
 import { SecretCryptoService } from './security/secret-crypto.service.js';
 import { BrokerCatalogService } from './catalog/broker-catalog.service.js';
-import { ADMIN_CREDENTIALS } from './contracts/platform-ports.js';
+import { ADMIN_CREDENTIALS, RESOURCE_STORAGE, ARTIFACT_UPLOADS, MEDIA_PROCESSING } from './contracts/platform-ports.js';
 import { MiniappProviderCredentialService } from './credentials/admin-credential.service.js';
 import { MiniappProviderCredential, MiniappProviderCredentialSchema } from './credentials/admin-credential.schema.js';
 import { BrokerProviderProfile, BrokerProviderProfileSchema,
@@ -45,6 +52,7 @@ import { BrokerProviderProfile, BrokerProviderProfileSchema,
     MongooseModule.forRoot(process.env.DATABASE_URL ?? 'mongodb://127.0.0.1:27017',
       { dbName: process.env.DATABASE_NAME ?? 'jovita_broker' }),
     MongooseModule.forFeature([
+      { name: TOOL_COMPUTE_MODEL, schema: ToolComputeSchema },
       { name: BrokerProviderProfile.name, schema: BrokerProviderProfileSchema },
       { name: BrokerOperation.name, schema: BrokerOperationSchema },
       { name: BrokerConnection.name, schema: BrokerConnectionSchema },
@@ -64,12 +72,15 @@ import { BrokerProviderProfile, BrokerProviderProfileSchema,
     ]),
     ScheduleModule.forRoot(),
   ],
-  controllers: [BrokerHealthController, BrokerController],
-  providers: [
+  controllers: [ToolComputeController, BrokerHealthController, BrokerController, BrokerResourceController],
+  providers: [ToolComputeService, ToolImageProviderService, ToolMonidService, ToolStockService,
     { provide: Redis, useFactory: () => new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379') },
     RedisService, CloudCallbackClient, GatewayBridgeService, MiniappInvocationService,
     BrokerAuthGuard, SecretCryptoService, BrokerCatalogService, MiniappProviderCredentialService,
     { provide: ADMIN_CREDENTIALS, useExisting: MiniappProviderCredentialService },
+    { provide: RESOURCE_STORAGE, useExisting: UploadsService },
+    { provide: ARTIFACT_UPLOADS, useExisting: UploadsService },
+    { provide: MEDIA_PROCESSING, useExisting: MediaProcessingService },
     BuiltinOperationCatalog, GoogleOAuthFlowService, GoogleWorkspaceAuthService,
     UploadsService, MediaJobService, MediaJobStepService, MediaJobWorker,
     MediaProcessingService, MediaSourceService, MediaArchiveService, VoiceLibraryService,

@@ -2,6 +2,7 @@ import { BadGatewayException, BadRequestException } from '@nestjs/common';
 import { isIP } from 'node:net';
 import { Ajv } from 'ajv';
 import type { BrokerOperation } from './broker-catalog.schema.js';
+import { validateResourceSchema } from '@jovita-ai/runtime';
 
 const ajv = new Ajv({ allErrors: true, strict: true, removeAdditional: false });
 export const SAFE_ID = /^[a-z][a-z0-9_-]{1,63}$/;
@@ -138,7 +139,8 @@ export class BrokerCatalogRules {
     if (input && (schema.type !== 'object' || schema.additionalProperties !== false)) {
       throw new BadRequestException('Input schema must be a closed object');
     }
-    try { ajv.compile(schema); } catch { throw new BadRequestException('Invalid JSON schema'); }
+    try { validateResourceSchema(schema, input ? 'input' : 'output'); ajv.compile(schema); }
+    catch { throw new BadRequestException('Invalid JSON schema or resource contract'); }
     return schema;
   }
   objectWithKeys(value: unknown, keys: string[], label: string): Record<string, unknown> {

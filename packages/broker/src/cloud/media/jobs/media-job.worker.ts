@@ -1,3 +1,4 @@
+import { approvedVideoWorkflow, assertLiveVideoWorkflow } from './video-workflow.js';
 import { Injectable, Logger, type OnApplicationBootstrap } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { createHash } from 'node:crypto';
@@ -7,6 +8,11 @@ import { tmpdir } from 'node:os';
 import { MediaJobService } from './media-job.service.js';
 import { MediaProviderRejection, OpenRouterMediaClient, openRouterMediaCost, stageProviderMedia, normalizeLyriaAudio } from './openrouter-media.client.js';
 import { ElevenLabsMediaClient } from './elevenlabs-media.client.js';
+import { WiroVideoClient, isWiroVideoModel, wiroChargedMicros, wiroCostCapMicros, wiroCredentials, wiroRequestFromPayload, wiroVideoEvidence, wiroVideoInput, wiroVideoRoute, wiroVideoState } from './wiro-video.client.js';
+import { isSpeechModel, speechModelSpec, speechProviderPayload } from './speech-models.js';
+import { RunwareClient, isRunwareLipsyncModel, runwareCostMicros, runwareEvidence, runwareLipsyncRoute, runwareLipsyncTask } from './runware-lipsync.client.js';
+import { MonidAudioClient, isMonidAudioModel, monidAudioBody, monidAudioEvidence, monidAudioRoute, monidAudioState, monidListedMicrosPerUnit, monidTextUnits } from './monid-audio.client.js';
+import { MonidVideoClient, type MonidVideoRoute, isMonidVideoModel, monidListedMicrosPerSecond, monidRunCostMicros, monidTalkingSeconds, monidVideoEvidence, monidVideoRoute, monidVideoState } from './monid-video.client.js';
 import { MiniappProviderCredentialService } from '../../saas-store/miniapp-provider-credential.service.js';
 import { MiniappInvocationService } from '../../saas-store/miniapp-invocation.service.js';
 import { AttachmentReservationException, UploadsService } from '../uploads/uploads.service.js';
@@ -19,6 +25,12 @@ import { MediaJobStepService } from './media-job-step.service.js';
 import { MediaArchiveService } from './media-archive.service.js';
 import { MEDIA_JOB_HEARTBEAT_MS } from './media-job-timing.js';
 import { readElevenLabsTariff } from './media-provider-tariffs.js';
+
+/**
+ * Lip-synced talking-head models: a portrait plus a voice; the voice sets the video's length.
+ * HeyGen was removed on 23 Nov 2026 (founder's decision); Talking Avatars runs on Alibaba Wan 2.7 through Monid.
+ */
+const TALKING_VIDEO_MODELS = new Set(['alibaba/wan2.7-i2v']);
 
 export class MediaRouteCompatibilityError extends Error {
   constructor(readonly code: string, message: string) {
@@ -37,6 +49,8 @@ export class MediaOutputValidationError extends Error {
 @Injectable()
 export class MediaJobWorker implements OnApplicationBootstrap {
   private readonly logger = new Logger(MediaJobWorker.name);
+  /** When a failed run was first seen without a billing record. */
+  private readonly unbilledSince = new Map<string, number>();
   private busy = false;
   private reconciling = false;
   constructor(
@@ -132,12 +146,18 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         return;
       }
       if (job.providerState === 'queued') job = await this.dispatch(job, work.request);
-      if (work.request.kind === 'video' && (job.providerState === 'running' || (job.providerState === 'unknown' && job.providerRequestId))) job = await this.poll(job);
+      // Video, and sound on Monid, run asynchronously: poll until the provider finishes.
+      const asynchronous = work.request.kind === 'video' || this.isMonidAudio(job);
+      if (asynchronous && (job.providerState === 'running' || (job.providerState === 'unknown' && job.providerRequestId))) job = await this.poll(job);
       if (job.providerState === 'succeeded' && job.assetState !== 'failed') {
         job = work.request.kind === 'video'
           ? await this.persist(await this.measureCompletedVideo(job, work.result), work.request)
-          : await this.recoverSynchronousPersistence(job, work.request);
+          : this.isMonidAudio(job)
+            ? await this.persistMonidAudio(await this.measureMonidAudio(job, work.result ?? {}), work.request)
+            : await this.recoverSynchronousPersistence(job, work.request);
       }
+      if (work.request.kind === 'video' && ['failed', 'cancelled'].includes(job.providerState))
+        job = await this.measureFailedVideo(job, work.result);
       if (['succeeded', 'failed', 'cancelled'].includes(job.providerState)) await this.settle(job);
       else await this.jobs.release(job);
     } catch (error) {
@@ -146,6 +166,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       // error handling never acts on the stale pre-dispatch object.
       try { job = await this.jobs.get(job.ownerId, job.environment, job.jobId); } catch { /* retain the last fenced state */ }
       if (error instanceof ProviderOutcomeUnknownError) {
+        this.logger.warn(`media_dispatch_outcome_unknown jobId=${job.jobId} provider=${job.provider} state=${job.providerState} reason=${error.message.slice(0, 300)}`);
         if (job.providerState === 'dispatching' && this.isRecoverableSynchronousAudio(job)) {
           // A synchronous response may have been journaled immediately before a
           // local state write failed. Promote that durable evidence instead of
@@ -166,18 +187,20 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         return;
       }
       if (error instanceof MediaProviderRejection && job.providerState === 'dispatching') {
+        this.logger.warn(`media_provider_rejected jobId=${job.jobId} provider=${job.provider} status=${error.status} code=${error.providerCode ?? 'none'}`);
         job = await this.jobs.terminal(job, 'failed', {
           status: error.status, rejected: true,
           ...(error.providerCode ? { provider_code: error.providerCode } : {}),
           ...(error.providerMessage ? { provider_message: error.providerMessage } : {}),
         }, 'PROVIDER_REJECTED');
-        job = await this.jobs.measure(job, 0, 'openrouter_usage');
+        const source = this.usageSource(job);
+        job = await this.jobs.measure(job, 0, source, source === 'account_tariff' ? readElevenLabsTariff(job.pricingSnapshot, job.operationId).version : undefined);
         await this.settle(job);
         return;
       }
       if (error instanceof MediaRouteCompatibilityError && job.providerState === 'queued') {
         job = await this.jobs.terminal(job, 'failed', { code: error.code, rejected: true, reason: error.message }, error.code);
-        job = await this.jobs.measure(job, 0, 'openrouter_usage');
+        job = await this.jobs.measure(job, 0, this.usageSource(job));
         await this.settle(job);
         return;
       }
@@ -198,7 +221,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       if (job.providerState === 'dispatching') {
         job = await this.jobs.terminal(job, 'failed', { rejected: true, reason: error instanceof Error ? error.message : 'provider rejection' }, 'PROVIDER_REJECTED');
         const voiceTariff = job.pricingSnapshot.voiceTariff as Record<string, unknown> | undefined;
-        job = await this.jobs.measure(job, 0, job.provider === 'openrouter' ? 'openrouter_usage' : 'account_tariff',
+        job = await this.jobs.measure(job, 0, this.usageSource(job),
           job.packId === 'voice-studio' && job.provider === 'elevenlabs'
             ? String(voiceTariff?.version ?? '')
             : job.provider === 'elevenlabs' ? this.tariffVersion(job, this.operation(job.operationId)) : undefined);
@@ -214,19 +237,36 @@ export class MediaJobWorker implements OnApplicationBootstrap {
 
   private async dispatch(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
     if (job.provider === 'elevenlabs' && request.kind === 'audio' && request.model === 'eleven_multilingual_v2') {
-      const config = await this.credentials.resolve(job.environment, job.packId, 'elevenlabs');
+      const config = await this.jobCredentials(job, 'elevenlabs');
       const client = new ElevenLabsMediaClient(this.key(config));
       job = await this.jobs.transition(job, 'dispatching');
       return this.dispatchQualifiedSpeech(job, request, () => client.speech(String(request.input), String(request.voice), Number(request.speed)));
     }
+    if (job.provider === 'monid') {
+      if (request.kind === 'audio' && isMonidAudioModel(request.model)) return this.dispatchMonidAudio(job, request);
+      if (request.kind !== 'video' || !isMonidVideoModel(request.model)) throw new MediaRouteCompatibilityError('VIDEO_ROUTE_UNAVAILABLE', 'Selected Monid media route is not supported');
+      return this.dispatchMonidVideo(job, request);
+    }
+    if (job.provider === 'runware') {
+      if (request.kind !== 'video' || !isRunwareLipsyncModel(request.model)) throw new MediaRouteCompatibilityError('VIDEO_ROUTE_UNAVAILABLE', 'Selected Runware media route is not supported');
+      return this.dispatchRunwareLipsync(job, request);
+    }
+    if (job.provider === 'wiro') {
+      if (request.kind !== 'video' || !isWiroVideoModel(request.model)) throw new MediaRouteCompatibilityError('VIDEO_ROUTE_UNAVAILABLE', 'Selected Wiro media route is not supported');
+      return this.dispatchWiroVideo(job, request);
+    }
     if (job.provider === 'openrouter') {
-      const config = await this.credentials.resolve(job.environment, job.packId, 'openrouter');
+      const config = await this.jobCredentials(job, 'openrouter');
       const client = new OpenRouterMediaClient(this.key(config));
-      if (request.kind === 'video') this.assertLiveVideoRoute(request, await client.discover('video'));
+      const videoCatalog = request.kind === 'video' ? await client.discover('video') : [];
+      if (request.kind === 'video') this.assertLiveVideoRoute(request, videoCatalog);
       if (request.kind === 'audio' && this.isSpeechModel(String(request.model))) {
         this.assertLiveSpeechRoute(request, await client.discover('speech'));
-        if (request.model === 'fish-audio/s2.1-pro'
-          && !(await client.modelEndpoints(String(request.model))).some(endpoint => endpoint.supports_voice_cloning === true)) {
+        const endpoints = await client.modelEndpoints(String(request.model));
+        // A model can stay in the catalogue with no serving endpoint (BYOK-only, as MiniMax HD became): fail once.
+        if (!endpoints.length) throw new MediaRouteCompatibilityError('SPEECH_ROUTE_UNAVAILABLE', 'Selected speech route is currently unavailable');
+        if (speechModelSpec(request.model).shape === 'stateless-clone'
+          && !endpoints.some(endpoint => endpoint.supports_voice_cloning === true)) {
           throw new Error('Selected speech route no longer supports stateless voice cloning');
         }
       }
@@ -250,6 +290,8 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         // OpenRouter does not advertise a generate_audio switch for H3 Max. Its
         // native soundtrack is qualified separately and checked on the result.
         if (providerRequest.model === 'minimax/hailuo-3-max') delete payload.generate_audio;
+        // A Remix keeps the clip's own sound, so it asks for no soundtrack; models without the switch are not sent it.
+        if (payload.generate_audio === false && videoCatalog.find(model => model.id === providerRequest.model)?.generate_audio !== true) delete payload.generate_audio;
         const receipt = await client.submitVideo(payload);
         const id = String(receipt.id);
         job = await this.jobs.transition(job, receipt.status === 'completed' ? 'running' : 'running', id);
@@ -257,15 +299,17 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         return job;
       }
       if (providerRequest.kind === 'audio' && this.isSpeechModel(String(providerRequest.model))) {
-        const generated = await client.speech(this.withoutInternal(providerRequest));
+        const speechPayload = speechProviderPayload(providerRequest);
+        const format = speechPayload.response_format as 'mp3' | 'wav';
+        const generated = await client.speech(speechPayload);
         try {
           const directory = await mkdtemp(join(tmpdir(), 'jovita-media-'));
           try {
-            const staged = await stageProviderMedia(generated.response, join(directory, 'voice.mp3'), 'audio');
+            const staged = await stageProviderMedia(generated.response, join(directory, `voice.${format}`), 'audio');
             const bytes = await readFile(staged.path);
             const evidence = {
               generation_id: generated.generationId,
-              audio_format: 'mp3',
+              audio_format: format,
               sha256: staged.sha256,
               size: staged.size,
               mime_type: staged.mimeType,
@@ -278,7 +322,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
             job = await this.jobs.terminal(job, 'succeeded', evidence);
             const micros = generated.generationId ? await client.generationCost(generated.generationId) : null;
             if (micros !== null) job = await this.jobs.measure(job, micros, 'openrouter_usage');
-            return this.persistSpeechAudio(job, bytes);
+            return this.persistSpeechAudio(job, bytes, format);
           } finally { await rm(directory, { recursive: true, force: true }); }
         } catch (error) {
           // A response was already received from the paid synchronous POST.
@@ -295,7 +339,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       throw new Error('OpenRouter media route has no qualified worker implementation');
     }
     if (job.provider === 'elevenlabs') {
-      const config = await this.credentials.resolve(job.environment, job.packId, 'elevenlabs');
+      const config = await this.jobCredentials(job, 'elevenlabs');
       const client = new ElevenLabsMediaClient(this.key(config));
       const operation = this.operation(job.operationId);
       const directory = await mkdtemp(join(tmpdir(), 'jovita-media-'));
@@ -303,13 +347,26 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         let source: ResolvedMediaSource | undefined;
         let sourcePath: string | undefined;
         if (operation === 'separate-stems' || operation === 'score-video') {
-          const kind = operation === 'score-video' ? 'video' : 'audio';
-          const attachmentId = request[operation === 'score-video' ? 'source_video_attachment_id' : 'source_audio_attachment_id'];
+          // Stems also take a video (tools: "keep the background music" on a clip); its soundtrack is split.
+          const stemsFromVideo = operation === 'separate-stems' && request.source_audio_attachment_id === undefined
+            && typeof request.source_video_attachment_id === 'string';
+          const kind = operation === 'score-video' || stemsFromVideo ? 'video' : 'audio';
+          const attachmentId = request[kind === 'video' ? 'source_video_attachment_id' : 'source_audio_attachment_id'];
           if (typeof attachmentId !== 'string') throw new Error('ElevenLabs source is required');
           source = await this.sources.resolve(job.ownerId, attachmentId, kind);
           sourcePath = join(directory, `source-${kind}`);
           await this.sources.downloadTo(source, sourcePath);
-          await this.processing.probe(sourcePath, kind);
+          const probed = await this.processing.probe(sourcePath, kind);
+          if (stemsFromVideo) {
+            if (!probed.hasAudio) throw new MediaRouteCompatibilityError('STEMS_SOURCE_SILENT', 'The video has no sound to separate');
+            const soundtrack = await this.processing.soundtrack(sourcePath, directory);
+            sourcePath = soundtrack.path;
+            source = { ...source, mimeType: 'audio/mpeg' };
+          }
+          // A tool priced the source length it declared; a longer source would cost more than was approved.
+          if (job.toolJobId && probed.durationMs > (Number(request.duration) + 1) * 1000) {
+            throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'The recording is longer than the approved length');
+          }
         }
         job = await this.jobs.transition(job, 'dispatching');
         const response = operation === 'generate'
@@ -391,9 +448,503 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     return { micros, version };
   }
 
+  /**
+   * A talking video on Monid (Alibaba Wan 2.7): one photo and one voice. The voice is converted to MP3 (the model takes only
+   * WAV or MP3; phone notes are M4A/AAC), stored privately, and both go to Monid as signed links. The voice sets the length:
+   * whole seconds, at least the model minimum, refused above the model maximum. The live price is checked before the paid run.
+   */
+  private async dispatchMonidVideo(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
+    let selected: ReturnType<typeof monidVideoRoute>;
+    try { selected = monidVideoRoute(String(request.model), String(request.resolution ?? '')); }
+    catch { throw new MediaRouteCompatibilityError('VIDEO_ROUTE_UNAVAILABLE', 'Selected video route is currently unavailable'); }
+    const { route, resolution } = selected;
+    if (route.mode !== 'talking') return this.dispatchMonidFrameVideo(job, request, route, resolution);
+    if (request.video_workflow !== undefined || request.first_frame_attachment_id !== undefined || request.last_frame_attachment_id !== undefined
+      || request.source_video_attachment_id !== undefined || request.reference_attachment_ids !== undefined || request.keyframe_attachment_ids !== undefined) {
+      throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'This talking video route takes one photo and one voice');
+    }
+    if (typeof request.source_image_attachment_id !== 'string') throw new MediaRouteCompatibilityError('TALKING_FACE_REQUIRED', 'A talking video needs one photo of the face');
+    if (typeof request.source_audio_attachment_id !== 'string') throw new MediaRouteCompatibilityError('TALKING_VOICE_REQUIRED', 'A talking video needs one voice recording');
+    const prompt = typeof request.prompt === 'string' ? request.prompt.trim() : '';
+    if (!prompt || prompt.length > 5000) throw new MediaRouteCompatibilityError('VIDEO_PROMPT_INVALID', 'The talking video direction must be 1-5000 characters');
+    const client = new MonidVideoClient(this.key(await this.jobCredentials(job, 'monid')));
+    const listed = monidListedMicrosPerSecond(await client.inspect(route), resolution.monid);
+    if (listed === null || listed > resolution.maxMicrosPerSecond) {
+      throw new MediaRouteCompatibilityError('VIDEO_PRICE_CHANGED', 'Selected video route pricing changed; submission is paused');
+    }
+    const image = await this.sources.resolve(job.ownerId, request.source_image_attachment_id, 'image');
+    const voice = await this.sources.resolve(job.ownerId, request.source_audio_attachment_id, 'audio');
+    const directory = await mkdtemp(join(tmpdir(), 'jovita-monid-voice-'));
+    let body: Record<string, unknown>;
+    try {
+      const voicePath = join(directory, 'voice-source');
+      await this.sources.downloadTo(voice, voicePath);
+      const probe = await this.processing.probe(voicePath, 'audio');
+      if (probe.durationMs > route.maxSeconds * 1000) {
+        throw new MediaRouteCompatibilityError('VOICE_TOO_LONG', `The voice recording is longer than ${route.maxSeconds} seconds`);
+      }
+      const seconds = monidTalkingSeconds(route, probe.durationMs);
+      const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units);
+      if (job.toolJobId && (!Number.isFinite(units) || seconds > Math.max(units, route.minSeconds))) {
+        throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'The voice is longer than the approved seconds');
+      }
+      const mp3 = await this.processing.drivingVoice(voicePath, directory, route.minSeconds);
+      const stored = await this.uploads.storeWorkerOutput(job.ownerId, { ...mp3, kind: 'audio', sourceKey: `${job.jobId}:driving-voice` });
+      const driving = await this.sources.resolve(job.ownerId, String(stored.attachmentId), 'audio');
+      body = {
+        prompt,
+        media: [{ type: 'first_frame', url: image.url }, { type: 'driving_audio', url: driving.url }],
+        resolution: resolution.monid,
+        duration: seconds,
+        prompt_extend: false,
+      };
+    } finally { await rm(directory, { recursive: true, force: true }); }
+    job = await this.jobs.transition(job, 'dispatching');
+    const receipt = await client.submitVideo(route, body);
+    return this.jobs.transition(job, 'running', String(receipt.runId));
+  }
+
+  /**
+   * Kling on Monid, on the developer's own Monid connection: a start picture and a prompt (frame routes), or a
+   * prompt in a chosen shape (text routes). A picture becomes a short-lived link; the seconds must fit the route
+   * and the approved allowance.
+   */
+  private async dispatchMonidFrameVideo(job: MediaJob, request: Record<string, unknown>, route: MonidVideoRoute,
+    resolution: { monid: string; maxMicrosPerSecond: number }): Promise<MediaJob> {
+    if (request.video_workflow !== undefined || request.last_frame_attachment_id !== undefined || request.source_video_attachment_id !== undefined
+      || request.source_audio_attachment_id !== undefined || request.reference_attachment_ids !== undefined || request.keyframe_attachment_ids !== undefined) {
+      throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'This video route takes one start picture');
+    }
+    const frameId = request.first_frame_attachment_id ?? request.source_image_attachment_id;
+    if (route.mode === 'frame' && typeof frameId !== 'string') throw new MediaRouteCompatibilityError('VIDEO_FRAME_REQUIRED', 'This video route needs one start picture');
+    if (route.mode === 'text' && frameId !== undefined) throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'This video route makes a video from words only');
+    const ratio = typeof request.aspect_ratio === 'string' ? request.aspect_ratio : '16:9';
+    if (route.mode === 'text' && !['21:9', '16:9', '9:16', '1:1'].includes(ratio)) {
+      throw new MediaRouteCompatibilityError('VIDEO_ASPECT_RATIO_UNSUPPORTED', 'This video route makes 21:9, 16:9, 9:16 or 1:1 videos');
+    }
+    const prompt = typeof request.prompt === 'string' ? request.prompt.trim() : '';
+    if (!prompt || prompt.length > 3000) throw new MediaRouteCompatibilityError('VIDEO_PROMPT_INVALID', 'The video description must be 1-3000 characters');
+    const seconds = Number(request.duration);
+    if (!Number.isSafeInteger(seconds) || seconds < route.minSeconds || seconds > route.maxSeconds) {
+      throw new MediaRouteCompatibilityError('VIDEO_DURATION_UNSUPPORTED', `This video route makes ${route.minSeconds}-${route.maxSeconds} second clips`);
+    }
+    const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units);
+    if (job.toolJobId && (!Number.isFinite(units) || seconds > units)) {
+      throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'The video is longer than the approved seconds');
+    }
+    const client = new MonidVideoClient(this.key(await this.jobCredentials(job, 'monid')));
+    if (route.priceGuard !== false) {
+      const listed = monidListedMicrosPerSecond(await client.inspect(route), resolution.monid);
+      if (listed === null || listed > resolution.maxMicrosPerSecond) {
+        throw new MediaRouteCompatibilityError('VIDEO_PRICE_CHANGED', 'Selected video route pricing changed; submission is paused');
+      }
+    }
+    const image = route.mode === 'frame' ? await this.sources.resolve(job.ownerId, String(frameId), 'image') : undefined;
+    const body: Record<string, unknown> = {
+      prompt,
+      ...(image ? { media: [{ type: 'first_frame', url: image.url }] } : { aspect_ratio: ratio }),
+      resolution: resolution.monid,
+      duration: seconds,
+      ...(route.audio === 'field' ? { audio: request.generate_audio === false ? 'off' : 'native', multi_shot: false } : {}),
+    };
+    job = await this.jobs.transition(job, 'dispatching');
+    const receipt = await client.submitVideo(route, body);
+    return this.jobs.transition(job, 'running', String(receipt.runId));
+  }
+
+  /**
+   * Sound on Monid (voice change, dubbing, voiceover), on the developer's own Monid connection. The live price is checked
+   * first. Text-to-speech sends the text and a voice id. Speech-to-speech converts the recording (or a video's sound) to
+   * MP3, stores it privately and sends a short-lived link; its length must fit the route and the approved seconds.
+   */
+  private async dispatchMonidAudio(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
+    let route: ReturnType<typeof monidAudioRoute>;
+    try { route = monidAudioRoute(request.model); }
+    catch { throw new MediaRouteCompatibilityError('SPEECH_ROUTE_UNAVAILABLE', 'Selected speech route is currently unavailable'); }
+    const savedVoiceId = request.saved_voice_id;
+    let voice = typeof request.voice === 'string' ? request.voice.trim() : '';
+    if (savedVoiceId !== undefined) {
+      // A user's saved voice: speech is changed into it on HeyGen, from a copy made once (see savedVoiceAtHeygen).
+      if (route.provider !== 'heygen' || route.operation !== 'speech-to-speech') {
+        throw new MediaRouteCompatibilityError('SAVED_VOICE_ROUTE_UNSUPPORTED', 'A saved voice can change speech only on heygen/speech-to-speech');
+      }
+      if (typeof savedVoiceId !== 'string' || request.voice !== undefined) {
+        throw new MediaRouteCompatibilityError('SPEECH_VOICE_UNAVAILABLE', 'Choose one saved voice or one library voice');
+      }
+    } else if (route.operation !== 'music' && !route.voice.test(voice)) throw new MediaRouteCompatibilityError('SPEECH_VOICE_UNAVAILABLE', 'Choose a voice id from this provider\'s voice library');
+    const client = new MonidAudioClient(this.key(await this.jobCredentials(job, 'monid')));
+    const listed = monidListedMicrosPerUnit(await client.inspectAudio(route), route);
+    if (listed === null || listed > route.maxMicrosPerUnit) {
+      throw new MediaRouteCompatibilityError('SPEECH_PRICE_CHANGED', 'Selected speech route pricing changed; submission is paused');
+    }
+    if (typeof savedVoiceId === 'string') voice = await this.savedVoiceAtHeygen(job, client, savedVoiceId, request.clone_consent === true);
+    let body: Record<string, unknown>;
+    if (route.operation === 'music') {
+      if (request.source_audio_attachment_id !== undefined || request.source_video_attachment_id !== undefined || request.voice !== undefined) {
+        throw new MediaRouteCompatibilityError('MUSIC_INPUT_UNSUPPORTED', 'A song takes a prompt and lyrics only');
+      }
+      try {
+        body = monidAudioBody(route, { voice: '', prompt: typeof request.prompt === 'string' ? request.prompt : undefined,
+          lyrics: typeof request.lyrics === 'string' ? request.lyrics : undefined, instrumental: request.instrumental === true,
+          seconds: Number(request.duration) });
+      } catch (error) { throw new MediaRouteCompatibilityError('MUSIC_INPUT_INVALID', error instanceof Error ? error.message : 'Invalid song request'); }
+    } else if (route.operation === 'text-to-speech') {
+      if (request.source_audio_attachment_id !== undefined || request.source_video_attachment_id !== undefined) {
+        throw new MediaRouteCompatibilityError('SPEECH_INPUT_UNSUPPORTED', 'Text-to-speech takes text, not a recording');
+      }
+      try {
+        body = monidAudioBody(route, { voice, text: typeof request.input === 'string' ? request.input : '',
+          ...(typeof request.language === 'string' ? { language: request.language } : {}) });
+      } catch (error) { throw new MediaRouteCompatibilityError('SPEECH_INPUT_INVALID', error instanceof Error ? error.message : 'Invalid speech request'); }
+    } else {
+      const audioId = request.source_audio_attachment_id;
+      const videoId = request.source_video_attachment_id;
+      if ((typeof audioId === 'string') === (typeof videoId === 'string')) {
+        throw new MediaRouteCompatibilityError('SPEECH_SOURCE_REQUIRED', 'Voice change needs exactly one recording or video');
+      }
+      const kind = typeof audioId === 'string' ? 'audio' : 'video';
+      const source = await this.sources.resolve(job.ownerId, String(audioId ?? videoId), kind);
+      const directory = await mkdtemp(join(tmpdir(), 'jovita-monid-speech-'));
+      try {
+        const sourcePath = join(directory, 'speech-source');
+        await this.sources.downloadTo(source, sourcePath);
+        const probe = await this.processing.probe(sourcePath, kind);
+        if (kind === 'video' && !probe.hasAudio) throw new MediaRouteCompatibilityError('SPEECH_SOURCE_SILENT', 'The video has no sound to change');
+        const seconds = Math.ceil(probe.durationMs / 1000);
+        if (!Number.isFinite(seconds) || seconds < 1) throw new MediaRouteCompatibilityError('SPEECH_SOURCE_INVALID', 'The recording length is unknown');
+        if (seconds > (route.maxInputSeconds ?? 300)) {
+          throw new MediaRouteCompatibilityError('VOICE_TOO_LONG', `The recording is longer than ${route.maxInputSeconds ?? 300} seconds`);
+        }
+        const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units);
+        if (job.toolJobId && (!Number.isFinite(units) || seconds > units)) {
+          throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'The recording is longer than the approved seconds');
+        }
+        const mp3 = await this.processing.drivingVoice(sourcePath, directory, 0);
+        const stored = await this.uploads.storeWorkerOutput(job.ownerId, { ...mp3, kind: 'audio', sourceKey: `${job.jobId}:speech-source` });
+        const sent = await this.sources.resolve(job.ownerId, String(stored.attachmentId), 'audio');
+        body = monidAudioBody(route, { voice, audioUrl: sent.url, seconds, removeBackgroundNoise: request.remove_background_noise === true });
+      } finally { await rm(directory, { recursive: true, force: true }); }
+    }
+    job = await this.jobs.transition(job, 'dispatching');
+    const receipt = await client.submitAudio(route, body);
+    return this.jobs.transition(job, 'running', String(receipt.runId));
+  }
+
+  /**
+   * HeyGen's id for a user's saved voice, on this tool developer's Monid connection. The first time, the voice is copied
+   * to HeyGen (free) — only when the user ticked consent for that — and the copy is remembered on the saved voice so it is
+   * made once and deleted when the user deletes the voice. A copy that is not ready yet is retried on the next pass.
+   */
+  private async savedVoiceAtHeygen(job: MediaJob, client: MonidAudioClient, savedVoiceId: string, consent: boolean): Promise<string> {
+    const creatorId = (job.pricingSnapshot as { credentialCreatorId?: unknown }).credentialCreatorId;
+    if (typeof creatorId !== 'string' || !creatorId) {
+      throw new MediaRouteCompatibilityError('SAVED_VOICE_ROUTE_UNSUPPORTED', 'A saved voice needs the tool developer\'s own Monid connection');
+    }
+    const key = { provider: 'heygen' as const, environment: job.environment, creatorId };
+    let clone = await this.voices.providerClone(job.ownerId, savedVoiceId, key);
+    if (clone?.status === 'failed') throw new MediaRouteCompatibilityError('VOICE_CLONE_FAILED', 'HeyGen could not use this saved voice; record it again');
+    if (!clone) {
+      if (!consent) throw new MediaRouteCompatibilityError('VOICE_CLONE_CONSENT_REQUIRED', 'The user must agree to their voice being copied to HeyGen first');
+      const saved = await this.voices.resolveForSynthesis(job.ownerId, savedVoiceId);
+      const reference = await this.sources.resolve(job.ownerId, String(saved.reference.attachmentId), 'audio');
+      const providerVoiceId = await client.cloneHeygenVoice(reference.url, `jovita ${savedVoiceId}`);
+      const made = { ...key, providerVoiceId, status: 'pending' as const, consentedAt: new Date() };
+      if (await this.voices.recordProviderClone(job.ownerId, savedVoiceId, made)) clone = made;
+      else {
+        // Another job copied it first, or the voice was deleted meanwhile: never keep a second copy.
+        await client.deleteHeygenVoice(providerVoiceId).catch(() => undefined);
+        clone = await this.voices.providerClone(job.ownerId, savedVoiceId, key);
+        if (!clone) throw new MediaRouteCompatibilityError('SPEECH_VOICE_UNAVAILABLE', 'Saved voice not found');
+      }
+    }
+    for (let attempt = 0; clone.status === 'pending' && attempt < 10; attempt++) {
+      const status = await client.heygenVoiceStatus(clone.providerVoiceId);
+      if (status === 'active' || status === 'failed') {
+        await this.voices.setProviderCloneStatus(job.ownerId, savedVoiceId, key, status);
+        clone = { ...clone, status };
+      } else await new Promise(resolve => setTimeout(resolve, this.cloneWaitMs));
+    }
+    if (clone.status === 'failed') throw new MediaRouteCompatibilityError('VOICE_CLONE_FAILED', 'HeyGen could not use this saved voice; record it again');
+    if (clone.status !== 'active') throw new Error('The saved voice copy is not ready yet');
+    return clone.providerVoiceId;
+  }
+  private cloneWaitMs = 2_000;
+
+  private async pollMonidAudio(job: MediaJob): Promise<MediaJob> {
+    const client = new MonidAudioClient(this.key(await this.jobCredentials(job, 'monid')));
+    const begun = await this.jobs.beginPoll(job); job = begun.job;
+    const run = await client.videoStatus(job.providerRequestId!);
+    const state = monidAudioState(run);
+    if (state === 'running') return this.jobs.finishPoll(job);
+    const evidence = monidAudioEvidence(run);
+    if (state === 'completed') {
+      job = await this.jobs.terminal(job, 'succeeded', evidence);
+      return this.measureMonidAudio(job, evidence);
+    }
+    job = await this.jobs.terminal(job, 'failed', evidence, 'PROVIDER_FAILED');
+    // A run that ends with a provider error is not charged; Monid bills only what it reports.
+    return this.jobs.measure(job, monidRunCostMicros(run) ?? 0, 'monid_usage');
+  }
+
+  private async measureMonidAudio(job: MediaJob, evidence: Record<string, unknown>): Promise<MediaJob> {
+    if (job.providerCostMicros !== null && job.providerCostMicros !== undefined) return job;
+    let micros = Number.isSafeInteger(evidence.cost_micros) ? Number(evidence.cost_micros) : null;
+    if (micros === null && job.providerRequestId) {
+      const client = new MonidAudioClient(this.key(await this.jobCredentials(job, 'monid')));
+      micros = monidRunCostMicros(await client.videoStatus(job.providerRequestId));
+    }
+    if (micros === null) throw new Error('Completed speech cost is not available yet');
+    const route = monidAudioRoute(job.model);
+    const request = (await this.jobs.readWork(job)).request;
+    const units = route.unit === 'song' ? 1 : route.unit === 'second'
+      ? Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units ?? route.maxInputSeconds ?? 300)
+      : monidTextUnits(route, String(request.input ?? ''));
+    if (micros > Math.ceil(route.maxMicrosPerUnit * Math.max(1, units))) {
+      this.logger.warn(`media_cost_over_cap jobId=${job.jobId} provider=monid costMicros=${micros}`);
+    }
+    return this.jobs.measure(job, micros, 'monid_usage');
+  }
+
+  /** The audio link is short-lived, so the run is read again and the sound stored right after it finishes. */
+  private async persistMonidAudio(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
+    if (job.assetState === 'ready') return job;
+    const route = monidAudioRoute(request.model ?? job.model);
+    const client = new MonidAudioClient(this.key(await this.jobCredentials(job, 'monid')));
+    const content = await client.audioContent(route, await client.videoStatus(job.providerRequestId!));
+    const format = content.mimeType === 'audio/wav' ? 'wav' : 'mp3';
+    const directory = await mkdtemp(join(tmpdir(), 'jovita-monid-audio-'));
+    try {
+      const response = new Response(Uint8Array.from(content.bytes), { headers: { 'content-type': content.mimeType, 'content-length': String(content.bytes.length) } });
+      const staged = await stageProviderMedia(response, join(directory, `voice.${format}`), 'audio');
+      const prepared = await this.processing.prepare({ path: staged.path, kind: 'audio', directory });
+      const asset = await this.persistPrepared(job, { ...staged, fileName: `voice.${format}`, kind: 'audio' }, prepared);
+      return this.jobs.assetsReady(job, [String(asset.attachmentId)]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  }
+
+  /**
+   * Lip-sync for dubbing on Runware, on the developer's own Runware key: the real clip plus a new voice track, and only
+   * the mouth is redrawn. The voice is converted to MP3 and stored privately; both go as short-lived links. Runware bills
+   * the seconds of video it returns, which is at most the clip's length, so the clip must fit the approved seconds.
+   */
+  private async dispatchRunwareLipsync(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
+    const route = runwareLipsyncRoute(request.model);
+    if (typeof request.source_video_attachment_id !== 'string') throw new MediaRouteCompatibilityError('LIPSYNC_VIDEO_REQUIRED', 'Lip-sync needs the video of the person speaking');
+    if (typeof request.source_audio_attachment_id !== 'string') throw new MediaRouteCompatibilityError('LIPSYNC_VOICE_REQUIRED', 'Lip-sync needs the new voice track');
+    if (request.video_workflow !== undefined || request.first_frame_attachment_id !== undefined || request.last_frame_attachment_id !== undefined
+      || request.source_image_attachment_id !== undefined || request.reference_attachment_ids !== undefined || request.keyframe_attachment_ids !== undefined) {
+      throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'Lip-sync takes one video and one voice track');
+    }
+    const client = new RunwareClient(this.key(await this.jobCredentials(job, 'runware')));
+    const video = await this.sources.resolve(job.ownerId, request.source_video_attachment_id, 'video');
+    const voice = await this.sources.resolve(job.ownerId, request.source_audio_attachment_id, 'audio');
+    if (Number(video.size) > 100 * 1024 * 1024) throw new MediaRouteCompatibilityError('VIDEO_TOO_LARGE', 'The video is larger than 100 MB');
+    const directory = await mkdtemp(join(tmpdir(), 'jovita-lipsync-'));
+    let task: Record<string, unknown>;
+    const taskUUID = RunwareClient.newTaskId();
+    try {
+      const videoPath = join(directory, 'lipsync-video');
+      const voicePath = join(directory, 'lipsync-voice');
+      await this.sources.downloadTo(video, videoPath);
+      await this.sources.downloadTo(voice, voicePath);
+      const videoProbe = await this.processing.probe(videoPath, 'video');
+      const voiceProbe = await this.processing.probe(voicePath, 'audio');
+      const seconds = Math.ceil(videoProbe.durationMs / 1000);
+      if (!Number.isFinite(seconds) || seconds < 1) throw new MediaRouteCompatibilityError('LIPSYNC_VIDEO_INVALID', 'The video length is unknown');
+      if (seconds > route.maxSeconds) throw new MediaRouteCompatibilityError('VIDEO_TOO_LONG', `This lip-sync model takes up to ${route.maxSeconds} seconds of video`);
+      if (voiceProbe.durationMs > 300_000) throw new MediaRouteCompatibilityError('VOICE_TOO_LONG', 'The voice track is longer than 5 minutes');
+      const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units);
+      if (job.toolJobId && (!Number.isFinite(units) || seconds > units)) {
+        throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'The video is longer than the approved seconds');
+      }
+      const mp3 = await this.processing.drivingVoice(voicePath, directory, 0);
+      const stored = await this.uploads.storeWorkerOutput(job.ownerId, { ...mp3, kind: 'audio', sourceKey: `${job.jobId}:lipsync-voice` });
+      const sent = await this.sources.resolve(job.ownerId, String(stored.attachmentId), 'audio');
+      try {
+        task = runwareLipsyncTask(route, { taskUUID, videoUrl: video.url, audioUrl: sent.url, syncMode: request.sync_mode, temperature: request.expressiveness });
+      } catch (error) { throw new MediaRouteCompatibilityError('LIPSYNC_SETTINGS_INVALID', error instanceof Error ? error.message : 'Invalid lip-sync settings'); }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+    job = await this.jobs.transition(job, 'dispatching');
+    await client.submit(task);
+    return this.jobs.transition(job, 'running', taskUUID);
+  }
+
+  private async pollRunwareLipsync(job: MediaJob): Promise<MediaJob> {
+    const client = new RunwareClient(this.key(await this.jobCredentials(job, 'runware')));
+    const begun = await this.jobs.beginPoll(job); job = begun.job;
+    const { state, item } = await client.status(job.providerRequestId!);
+    if (state === 'running') return this.jobs.finishPoll(job);
+    const evidence = runwareEvidence(state, item, job.providerRequestId!);
+    if (state === 'completed') {
+      job = await this.jobs.terminal(job, 'succeeded', evidence);
+      return this.measureRunwareLipsync(job, evidence);
+    }
+    job = await this.jobs.terminal(job, 'failed', evidence, 'PROVIDER_FAILED');
+    // Runware does not charge failed generations.
+    return this.jobs.measure(job, runwareCostMicros(item) ?? 0, 'runware_usage');
+  }
+
+  private async measureRunwareLipsync(job: MediaJob, evidence: Record<string, unknown>): Promise<MediaJob> {
+    if (job.providerCostMicros !== null && job.providerCostMicros !== undefined) return job;
+    let micros = Number.isSafeInteger(evidence.cost_micros) ? Number(evidence.cost_micros) : null;
+    if (micros === null && job.providerRequestId) {
+      const client = new RunwareClient(this.key(await this.jobCredentials(job, 'runware')));
+      micros = runwareCostMicros((await client.status(job.providerRequestId)).item);
+    }
+    if (micros === null) throw new Error('Completed lip-sync cost is not available yet');
+    const route = runwareLipsyncRoute(job.model);
+    const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units ?? route.maxSeconds);
+    if (micros > route.maxMicrosPerSecond * Math.max(1, units)) {
+      this.logger.warn(`media_cost_over_cap jobId=${job.jobId} provider=runware costMicros=${micros}`);
+    }
+    return this.jobs.measure(job, micros, 'runware_usage');
+  }
+
+  /** The video link is read again from the task (never stored) and the result stored right after it finishes. */
+  private async persistRunwareLipsync(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
+    const client = new RunwareClient(this.key(await this.jobCredentials(job, 'runware')));
+    const { state, item } = await client.status(job.providerRequestId!);
+    if (state !== 'completed') throw new Error('Runware lip-sync is not ready');
+    const directory = await mkdtemp(join(tmpdir(), 'jovita-lipsync-out-'));
+    try {
+      const staged = await stageProviderMedia(await client.videoContent(item), join(directory, 'video.mp4'), 'video');
+      const prepared = await this.processing.prepare({ path: staged.path, kind: 'video', directory });
+      if (!prepared.metadata.hasAudio) throw new MediaOutputValidationError('LIPSYNC_AUDIO_MISSING', 'The lip-synced video came back without the voice track');
+      const asset = await this.persistPrepared(job, { ...staged, fileName: 'video.mp4', kind: 'video' }, prepared);
+      void request;
+      return this.jobs.assetsReady(job, [String(asset.attachmentId)]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  }
+
+  private async pollMonidVideo(job: MediaJob): Promise<MediaJob> {
+    const client = new MonidVideoClient(this.key(await this.jobCredentials(job, 'monid')));
+    const begun = await this.jobs.beginPoll(job); job = begun.job;
+    const run = await client.videoStatus(job.providerRequestId!);
+    const state = monidVideoState(run);
+    if (state === 'running') return this.jobs.finishPoll(job);
+    const evidence = monidVideoEvidence(run);
+    if (state === 'completed') {
+      job = await this.jobs.terminal(job, 'succeeded', evidence);
+      return this.measureMonidVideo(job, evidence);
+    }
+    job = await this.jobs.terminal(job, 'failed', evidence, 'PROVIDER_FAILED');
+    // Monid bills only what the run reports; a failed run with no reported cost was not billed.
+    return this.jobs.measure(job, monidRunCostMicros(run) ?? 0, 'monid_usage');
+  }
+
+  private async measureMonidVideo(job: MediaJob, evidence: Record<string, unknown>): Promise<MediaJob> {
+    if (job.providerCostMicros !== null && job.providerCostMicros !== undefined) return job;
+    let micros = Number.isSafeInteger(evidence.cost_micros) ? Number(evidence.cost_micros) : null;
+    if (micros === null && job.providerRequestId) {
+      const client = new MonidVideoClient(this.key(await this.jobCredentials(job, 'monid')));
+      micros = monidRunCostMicros(await client.videoStatus(job.providerRequestId));
+    }
+    if (micros === null) throw new Error('Completed video cost is not available yet');
+    const resolution = String((await this.jobs.readWork(job)).request.resolution ?? '');
+    const cap = monidVideoRoute(job.model, resolution);
+    if (micros > cap.resolution.maxMicrosPerSecond * cap.route.maxSeconds) {
+      this.logger.warn(`media_cost_over_cap jobId=${job.jobId} provider=monid costMicros=${micros}`);
+    }
+    return this.jobs.measure(job, micros, 'monid_usage');
+  }
+
+  /** The video link lasts 24 h, so the result is fetched again from the run and stored right after it finishes. */
+  private async persistMonidVideo(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
+    const client = new MonidVideoClient(this.key(await this.jobCredentials(job, 'monid')));
+    const run = await client.videoStatus(job.providerRequestId!);
+    const directory = await mkdtemp(join(tmpdir(), 'jovita-monid-video-'));
+    try {
+      const staged = await stageProviderMedia(await client.videoContent(run), join(directory, 'video.mp4'), 'video');
+      let expectedDuration: number | undefined;
+      if (typeof request.source_audio_attachment_id === 'string') {
+        const { route } = monidVideoRoute(String(request.model), String(request.resolution ?? ''));
+        const voice = await this.sources.resolve(job.ownerId, request.source_audio_attachment_id, 'audio');
+        const voicePath = join(directory, 'talking-source-audio');
+        await this.sources.downloadTo(voice, voicePath);
+        expectedDuration = monidTalkingSeconds(route, (await this.processing.probe(voicePath, 'audio')).durationMs);
+      }
+      const prepared = await this.processing.prepare({ path: staged.path, kind: 'video', directory,
+        ...(expectedDuration !== undefined ? { expectedDurationSeconds: expectedDuration } : {}) });
+      if (TALKING_VIDEO_MODELS.has(String(request.model)) && !prepared.metadata.hasAudio) {
+        throw new MediaOutputValidationError('TALKING_AUDIO_MISSING', 'The talking video came back without the voice track');
+      }
+      const asset = await this.persistPrepared(job, { ...staged, fileName: 'video.mp4', kind: 'video' }, prepared);
+      return this.jobs.assetsReady(job, [String(asset.attachmentId)]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  }
+
+  /**
+   * Seedance 2.5 Uncensored on Wiro, on the developer's own Wiro connection. Owned files become short-lived links and
+   * the request takes the same preparation as OpenRouter video (an approved Remix workflow included), then is mapped to
+   * Wiro's fields. Wiro bills from tokens after the run; its real charge is recorded when the run ends.
+   */
+  private async dispatchWiroVideo(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
+    try { wiroVideoRoute(String(request.model), String(request.resolution ?? '')); }
+    catch { throw new MediaRouteCompatibilityError('VIDEO_ROUTE_UNAVAILABLE', 'Selected video route is currently unavailable'); }
+    // A tool's single picture (source_image_attachment_id) is sent as a reference picture: Flash's inputImage, or
+    // Seedance 2.5's inputImageReference. Keyframes are a Runway feature Wiro does not have.
+    if (request.keyframe_attachment_ids !== undefined) {
+      throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'This video route takes frames, reference pictures, videos and audio only');
+    }
+    const client = await this.wiroClient(job);
+    const prepared = this.withoutInternal(await this.materializeVideoRequest(job, request));
+    let wiroRequest: ReturnType<typeof wiroRequestFromPayload>;
+    try { wiroRequest = wiroRequestFromPayload(prepared); wiroVideoInput(wiroRequest); }
+    catch (error) { throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', error instanceof Error ? error.message : 'Unsupported Wiro request'); }
+    job = await this.jobs.transition(job, 'dispatching');
+    const receipt = await client.submitVideo(wiroRequest);
+    return this.jobs.transition(job, 'running', receipt.taskId);
+  }
+
+  private async wiroClient(job: MediaJob): Promise<WiroVideoClient> {
+    let apiKey: string;
+    try { apiKey = wiroCredentials(await this.jobCredentials(job, 'wiro')).apiKey; }
+    catch { throw new Error('Provider credential missing'); }
+    return new WiroVideoClient(apiKey);
+  }
+
+  private async pollWiroVideo(job: MediaJob): Promise<MediaJob> {
+    const client = await this.wiroClient(job);
+    const begun = await this.jobs.beginPoll(job); job = begun.job;
+    let task = await client.videoStatus(job.providerRequestId!);
+    // Wiro bills only finished tasks, so a buyer's cancel stops the task instead of paying for it.
+    if (job.cancellationRequested && wiroVideoState(task) === 'running') {
+      await client.kill(job.providerRequestId!).catch(() => undefined);
+      task = await client.videoStatus(job.providerRequestId!);
+    }
+    const state = wiroVideoState(task);
+    if (state === 'running') return this.jobs.finishPoll(job);
+    const evidence = wiroVideoEvidence(task);
+    if (state === 'completed') {
+      job = await this.jobs.terminal(job, 'succeeded', evidence);
+      return this.measureWiroVideo(job, evidence);
+    }
+    job = await this.jobs.terminal(job, job.cancellationRequested ? 'cancelled' : 'failed', evidence, job.cancellationRequested ? undefined : 'PROVIDER_FAILED');
+    // Failed and cancelled tasks are not billed; Wiro reports them as 0.
+    return this.jobs.measure(job, wiroChargedMicros(task) ?? 0, 'wiro_usage');
+  }
+
+  /** Wiro records the charge a few seconds after the end; until then the job waits and is measured on a later pass. */
+  private async measureWiroVideo(job: MediaJob, evidence: Record<string, unknown>): Promise<MediaJob> {
+    if (job.providerCostMicros !== null && job.providerCostMicros !== undefined) return job;
+    let micros = Number.isSafeInteger(evidence.cost_micros) ? Number(evidence.cost_micros) : null;
+    if (micros === null && job.providerRequestId) micros = wiroChargedMicros(await (await this.wiroClient(job)).videoStatus(job.providerRequestId));
+    if (micros === null) throw new Error('Completed video cost is not available yet');
+    const request = (await this.jobs.readWork(job)).request;
+    const { route, maxMicrosPerSecond } = wiroVideoRoute(job.model, String(request.resolution ?? ''));
+    const workflow = approvedVideoWorkflow(request);
+    const seconds = Number(request.duration) > 0 ? Number(request.duration) : route.maxSeconds;
+    const cap = wiroCostCapMicros(maxMicrosPerSecond, seconds, workflow ? workflow.source.durationMs / 1000 : 0);
+    if (micros > cap) this.logger.warn(`media_cost_over_cap jobId=${job.jobId} provider=wiro costMicros=${micros} capMicros=${cap}`);
+    return this.jobs.measure(job, micros, 'wiro_usage');
+  }
+
   private async poll(job: MediaJob): Promise<MediaJob> {
+    if (job.provider === 'monid' && job.providerRequestId) return this.isMonidAudio(job) ? this.pollMonidAudio(job) : this.pollMonidVideo(job);
+    if (job.provider === 'wiro' && job.providerRequestId) return this.pollWiroVideo(job);
+    if (job.provider === 'runware' && job.providerRequestId) return this.pollRunwareLipsync(job);
     if (job.provider !== 'openrouter' || !job.providerRequestId) return job;
-    const config = await this.credentials.resolve(job.environment, job.packId, 'openrouter');
+    const config = await this.jobCredentials(job, 'openrouter');
     const client = new OpenRouterMediaClient(this.key(config));
     const begun = await this.jobs.beginPoll(job); job = begun.job;
     const status = await client.videoStatus(job.providerRequestId);
@@ -413,13 +964,18 @@ export class MediaJobWorker implements OnApplicationBootstrap {
 
   private async persist(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
     if (job.assetState === 'ready') return job;
-    if (job.provider !== 'openrouter' || !job.providerRequestId) throw new Error('Completed provider result is not downloadable');
-    const config = await this.credentials.resolve(job.environment, job.packId, 'openrouter');
-    const client = new OpenRouterMediaClient(this.key(config));
+    if (job.provider === 'monid' && job.providerRequestId) return this.persistMonidVideo(job, request);
+    if (job.provider === 'runware' && job.providerRequestId) return this.persistRunwareLipsync(job, request);
+    if (!['openrouter', 'wiro'].includes(job.provider) || !job.providerRequestId) throw new Error('Completed provider result is not downloadable');
+    const providerRequestId = job.providerRequestId;
+    // Wiro's output link is read again from the task (never stored) and must be on Wiro's own storage.
+    const content = job.provider === 'wiro'
+      ? async () => { const wiro = await this.wiroClient(job); return wiro.videoContent(await wiro.videoStatus(providerRequestId)); }
+      : async () => new OpenRouterMediaClient(this.key(await this.jobCredentials(job, 'openrouter'))).videoContent(providerRequestId);
     const directory = await mkdtemp(join(tmpdir(), 'jovita-media-'));
     try {
-      const staged = await stageProviderMedia(await client.videoContent(job.providerRequestId), join(directory, 'video.mp4'), 'video');
-      if (request.model === 'bytedance/seedance-2.5' && typeof request.source_video_attachment_id === 'string') {
+      const staged = await stageProviderMedia(await content(), join(directory, 'video.mp4'), 'video');
+      if (request.model === 'bytedance/seedance-2.5' && !request.video_workflow && typeof request.source_video_attachment_id === 'string') {
         const source = await this.sources.resolve(job.ownerId, request.source_video_attachment_id, 'video');
         const sourcePath = join(directory, 'source-video');
         await this.sources.downloadTo(source, sourcePath);
@@ -438,14 +994,15 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       }
       let expectedDuration: number | undefined;
       let expectedDimensions: { width?: number; height?: number } | undefined;
-      if (request.model === 'runway/aleph-2' && typeof request.source_video_attachment_id === 'string') {
+      // A Remix shows the size that came back; only plain edits promise the source canvas.
+      if (request.model === 'runway/aleph-2' && !request.video_workflow && typeof request.source_video_attachment_id === 'string') {
         const source = await this.sources.resolve(job.ownerId, request.source_video_attachment_id, 'video');
         const sourcePath = join(directory, 'remix-source-video');
         await this.sources.downloadTo(source, sourcePath);
         const sourceProbe = await this.processing.probe(sourcePath, 'video');
         expectedDuration = sourceProbe.durationMs / 1000;
         expectedDimensions = { width: sourceProbe.width, height: sourceProbe.height };
-      } else if (request.model === 'heygen/avatar-iv' && typeof request.source_audio_attachment_id === 'string') {
+      } else if (TALKING_VIDEO_MODELS.has(String(request.model)) && typeof request.source_audio_attachment_id === 'string') {
         const source = await this.sources.resolve(job.ownerId, request.source_audio_attachment_id, 'audio');
         const sourcePath = join(directory, 'lip-sync-source-audio');
         await this.sources.downloadTo(source, sourcePath);
@@ -453,8 +1010,29 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       } else if (request.duration !== undefined) {
         expectedDuration = Number(request.duration);
       }
-      const output = request.model === 'minimax/hailuo-3-max' && request.generate_audio === false
+      let output = request.model === 'minimax/hailuo-3-max' && request.generate_audio === false
         ? await this.processing.stripVideoAudio(staged.path, directory) : staged;
+      const workflow = approvedVideoWorkflow(request);
+      if (workflow) {
+        // Retain the provider success even if local processing/delivery needs recovery.
+        await this.uploads.storeWorkerOutput(job.ownerId, { ...staged, fileName: 'provider-original.mp4', kind: 'video', sourceKey: `${job.jobId}:provider-original` });
+        const source = await this.sources.resolve(job.ownerId, workflow.source.attachmentId, 'video');
+        const sourcePath = join(directory, 'remix-audio-source');
+        await this.sources.downloadTo(source, sourcePath);
+        let lengthMs: number | undefined;
+        // Models make whole seconds. The extra end of a result is cut; a result that misses part of the clip is not stretched.
+        let fitted = await this.processing.fitToLength(staged.path, workflow.source.durationMs, directory);
+        if (!fitted) {
+          // A result that stops up to a second early is kept at its own length (the sound is cut to match), not refunded.
+          lengthMs = await this.processing.shortResultLength(staged.path, workflow.source.durationMs);
+          if (lengthMs !== undefined) fitted = staged.path;
+        }
+        if (!fitted) throw new MediaOutputValidationError('REMIX_TIMING_CHANGED', 'The result changed the source timing. The original provider result was retained for review.');
+        expectedDuration = (lengthMs ?? workflow.source.durationMs) / 1000;
+        output = workflow.preserveAudio
+          ? await this.processing.preserveSourceAudio(fitted, sourcePath, directory, lengthMs)
+          : await this.processing.stripVideoAudio(fitted, directory);
+      }
       const prepared = await this.processing.prepare({ path: output.path, kind: 'video', directory,
         ...(expectedDuration !== undefined ? { expectedDurationSeconds: expectedDuration } : {}) });
       if (request.model === 'minimax/hailuo-3-max' && request.generate_audio === true && !prepared.metadata.hasAudio) {
@@ -470,6 +1048,33 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
 
+  /**
+   * Some models report a failure without its cost. The generation record has it, so the user's hold is released
+   * now instead of at the retry limit. A run that OpenRouter reports as failed and still has no billing record for
+   * two minutes later was not billed. Any other problem with the lookup leaves the job waiting as before.
+   */
+  private async measureFailedVideo(job: MediaJob, evidence: Record<string, unknown> | undefined): Promise<MediaJob> {
+    if (job.provider !== 'openrouter' || (job.providerCostMicros !== null && job.providerCostMicros !== undefined)) return job;
+    const generationId = typeof evidence?.generation_id === 'string' ? evidence.generation_id.trim() : '';
+    if (!generationId) return job;
+    let micros: number | null = null;
+    try {
+      const config = await this.jobCredentials(job, 'openrouter');
+      micros = await new OpenRouterMediaClient(this.key(config)).generationCost(generationId);
+    } catch (error) {
+      const status = error instanceof MediaProviderRejection ? error.status : undefined;
+      this.logger.warn(`media_failed_cost_unavailable jobId=${job.jobId} status=${status ?? 'none'}`);
+      if (status !== 404 || job.providerState !== 'failed' || evidence?.status !== 'failed') return job;
+      const first = this.unbilledSince.get(job.jobId) ?? Date.now();
+      this.unbilledSince.set(job.jobId, first);
+      if (Date.now() - first < 120_000) return job;
+      micros = 0;
+    }
+    if (micros === null) return job;
+    this.unbilledSince.delete(job.jobId);
+    return this.jobs.measure(job, micros, 'openrouter_usage');
+  }
+
   private async measureCompletedVideo(
     job: MediaJob,
     evidence: Record<string, unknown> | undefined,
@@ -477,13 +1082,16 @@ export class MediaJobWorker implements OnApplicationBootstrap {
   ): Promise<MediaJob> {
     if (job.providerCostMicros !== null && job.providerCostMicros !== undefined) return job;
     const terminal = evidence ?? {};
+    if (job.provider === 'monid') return this.measureMonidVideo(job, terminal);
+    if (job.provider === 'wiro') return this.measureWiroVideo(job, terminal);
+    if (job.provider === 'runware') return this.measureRunwareLipsync(job, terminal);
     let micros = openRouterMediaCost(terminal);
     if (micros === null) {
       const generationId = typeof terminal.generation_id === 'string' ? terminal.generation_id.trim() : '';
       if (!generationId) throw new Error('Completed video response has no cost or generation identity');
       let client = existingClient;
       if (!client) {
-        const config = await this.credentials.resolve(job.environment, job.packId, 'openrouter');
+        const config = await this.jobCredentials(job, 'openrouter');
         client = new OpenRouterMediaClient(this.key(config));
       }
       micros = await client.generationCost(generationId);
@@ -495,7 +1103,18 @@ export class MediaJobWorker implements OnApplicationBootstrap {
   private async recoverSynchronousPersistence(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
     if ((job.assetState === 'ready' && job.providerCostMicros !== null)
       || (job.assetState === 'failed' && job.failureCode !== 'PROVIDER_RESULT_PERSISTENCE_LOST')) return job;
-    if (job.packId === 'voice-studio' && job.operationId === 'speak-auto' && job.provider === 'elevenlabs') {
+    if (job.toolJobId && request.kind === 'transcript') {
+      const work = await this.jobs.readWork(job);
+      if (!work.result) throw new Error('Transcript recovery evidence is missing');
+      if (job.providerCostMicros === null) {
+        const config = await this.jobCredentials(job, 'openrouter');
+        const micros = openRouterMediaCost(work.result) ?? (job.providerRequestId ? await new OpenRouterMediaClient(this.key(config)).generationCost(job.providerRequestId) : null);
+        if (micros === null) return this.jobs.release(job, 30000);
+        job = await this.jobs.measure(job, micros, 'openrouter_usage');
+      }
+      return this.persistTranscript(job, work.result, String(request.output_format ?? 'txt'));
+    }
+    if (job.packId === 'voice-studio' && job.operationId === 'speak-auto'  && job.provider === 'elevenlabs') {
       const saved = await this.jobs.readAudioResult(job);
       if (saved) {
         if (job.providerCostMicros === null) {
@@ -517,7 +1136,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         if (job.providerCostMicros === null) {
           let micros = openRouterMediaCost(saved.evidence);
           if (micros === null && job.providerRequestId) {
-            const config = await this.credentials.resolve(job.environment, job.packId, 'openrouter');
+            const config = await this.jobCredentials(job, 'openrouter');
             micros = await new OpenRouterMediaClient(this.key(config)).generationCost(job.providerRequestId);
           }
           if (micros !== null) job = await this.jobs.measure(job, micros, 'openrouter_usage');
@@ -525,7 +1144,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         if (job.assetState === 'ready') return job;
         return job.model.startsWith('google/lyria-3-')
           ? this.persistLyriaAudio(job, request, saved.bytes, String(saved.evidence.audio_format))
-          : this.persistSpeechAudio(job, saved.bytes);
+          : this.persistSpeechAudio(job, saved.bytes, saved.evidence.audio_format === 'wav' ? 'wav' : 'mp3');
       }
     }
     if (job.provider === 'elevenlabs' && ['generate', 'score-video'].includes(this.operation(job.operationId))) {
@@ -550,7 +1169,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     // preserve the known provider cost and settle cost-only; never repeat the
     // paid POST.
     if (job.provider === 'openrouter' && job.providerRequestId && job.providerCostMicros === null) {
-      const config = await this.credentials.resolve(job.environment, job.packId, 'openrouter');
+      const config = await this.jobCredentials(job, 'openrouter');
       const micros = await new OpenRouterMediaClient(this.key(config)).generationCost(job.providerRequestId);
       if (micros === null) return this.jobs.release(job, 30_000);
       job = await this.jobs.measure(job, micros, 'openrouter_usage');
@@ -592,15 +1211,15 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     return typeof value === 'string' && value.trim() ? value : undefined;
   }
 
-  private async persistSpeechAudio(job: MediaJob, bytes: Buffer): Promise<MediaJob> {
+  private async persistSpeechAudio(job: MediaJob, bytes: Buffer, format: 'mp3' | 'wav' = 'mp3'): Promise<MediaJob> {
     const directory = await mkdtemp(join(tmpdir(), 'jovita-voice-'));
     try {
       const response = new Response(Uint8Array.from(bytes), {
-        headers: { 'content-type': 'audio/mpeg', 'content-length': String(bytes.length) },
+        headers: { 'content-type': format === 'wav' ? 'audio/wav' : 'audio/mpeg', 'content-length': String(bytes.length) },
       });
-      const staged = await stageProviderMedia(response, join(directory, 'voice.mp3'), 'audio');
+      const staged = await stageProviderMedia(response, join(directory, `voice.${format}`), 'audio');
       const prepared = await this.processing.prepare({ path: staged.path, kind: 'audio', directory });
-      const asset = await this.persistPrepared(job, { ...staged, fileName: 'voice.mp3', kind: 'audio' }, prepared);
+      const asset = await this.persistPrepared(job, { ...staged, fileName: `voice.${format}`, kind: 'audio' }, prepared);
       return this.jobs.assetsReady(job, [String(asset.attachmentId)]);
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
@@ -652,10 +1271,14 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       const usageSeconds = Math.max(1, Math.ceil(Number((generated.body.usage as Record<string, unknown> | undefined)?.seconds ?? generated.body.duration ?? 1)));
       job = await this.jobs.measure(job, micros, 'openrouter_usage', undefined, usageSeconds);
     }
-    const outputFormat = String(request.transcript_output_format ?? 'txt');
+    return this.persistTranscript(job, generated.body, String(request.transcript_output_format ?? 'txt'));
+  }
+
+  private async persistTranscript(job: MediaJob, body: Record<string, unknown>, outputFormat: string): Promise<MediaJob> {
+    if (!['txt', 'json', 'vtt', 'srt'].includes(outputFormat)) throw new Error('Unsupported transcript format');
     const directory = await mkdtemp(join(tmpdir(), 'jovita-transcript-'));
     try {
-      const rendered = this.renderTranscript(generated.body, outputFormat);
+      const rendered = this.renderTranscript(body, outputFormat);
       const extension = outputFormat;
       const path = join(directory, `transcript.${extension}`);
       await writeFile(path, rendered, { flag: 'wx', mode: 0o600 });
@@ -739,6 +1362,11 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       const inputPath = join(directory, expected === 'audio' ? 'source-audio' : 'source-video');
       const flacPath = join(directory, 'source.flac');
       await this.sources.downloadTo(source, inputPath);
+      if (job.toolJobId) {
+        const probe = await this.processing.probe(inputPath, expected);
+        const allowance = job.pricingSnapshot.allowance as { units?: number } | undefined;
+        if (!allowance?.units || probe.durationMs > allowance.units * 60000) throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'Source media exceeds approved minutes');
+      }
       const normalized = await this.processing.transcriptionInput(inputPath, flacPath);
       if (normalized.size > 24 * 1024 * 1024) throw new Error('Normalized transcription input exceeds provider limits');
       const bytes = await readFile(flacPath);
@@ -750,18 +1378,34 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         input_audio: { data: bytes.toString('base64'), format: 'flac' },
         response_format: 'verbose_json',
         timestamp_granularities: timestamps === 'word' ? ['segment', 'word'] : timestamps === 'segment' ? ['segment'] : [],
-        provider: { options: { deepgram: {
+        ...(String(request.model).startsWith('deepgram/') ? { provider: { options: { deepgram: {
           diarize: request.diarize === true, smart_format: true, punctuate: true, detect_language: request.language === undefined,
-        } } },
+        } } } } : {}),
         ...(request.language ? { language: request.language } : {}),
         transcript_output_format: request.output_format,
       };
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
 
+  private jobCredentials(job: MediaJob, provider: string) {
+    const creatorId = (job.pricingSnapshot as { credentialCreatorId?: unknown } | undefined)?.credentialCreatorId;
+    if (job.toolJobId && typeof creatorId === 'string') return this.credentials.resolveCreator(job.environment, creatorId, provider);
+    return job.toolJobId ? this.credentials.resolveEnvironment(job.environment, provider)
+      : this.credentials.resolve(job.environment, job.packId, provider);
+  }
+
   private async settle(job: MediaJob): Promise<void> {
     if (job.billingState === 'settled') return;
     if (job.providerCostMicros === null) { await this.jobs.release(job, 30_000); return; }
+    if (job.toolJobId) {
+      if (job.providerState === 'succeeded' && !['ready', 'failed'].includes(job.assetState)) { await this.jobs.release(job, 10000); return; }
+      await this.invocations.completeToolMedia({ jobId: job.toolJobId, ownerId: job.ownerId, environment: job.environment, mediaJobId: job.jobId, callId: job.callId,
+        state: job.providerState === 'succeeded' && job.assetState === 'ready' ? 'done' : 'failed', attachmentIds: job.assetIds, providerCostMicros: job.providerCostMicros, errorCode: job.failureCode });
+      if (job.assetState === 'ready' && job.deliveryState !== 'delivered') job = await this.jobs.delivered(job);
+      job = await this.jobs.settled(job, `tool:${job.toolJobId}:${job.jobId}`);
+      await this.jobs.release(job).catch(() => undefined);
+      return;
+    }
     if (job.providerState === 'succeeded' && job.assetState === 'ready' && job.deliveryState === 'pending') {
       if (!job.deliveryDeadlineAt || job.deliveryDeadlineAt.getTime() > Date.now()) {
         await this.jobs.waitForDelivery(job);
@@ -796,7 +1440,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       // Resolve every reference before the first paid segment is dispatched.
       await this.voices.resolveForSynthesis(job.ownerId, voice);
     }
-    const config = await this.credentials.resolve(job.environment, job.packId, 'openrouter');
+    const config = await this.jobCredentials(job, 'openrouter');
     const client = new OpenRouterMediaClient(this.key(config));
     if (!(await client.discover('speech')).some(model => model.id === request.model)
       || !(await client.modelEndpoints(String(request.model))).some(endpoint => endpoint.supports_voice_cloning === true)) {
@@ -895,7 +1539,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     const sourceId = request.source_audio_attachment_id;
     if (typeof sourceId !== 'string') throw new Error('Music editing requires private source audio');
     const source = await this.sources.resolve(job.ownerId, sourceId, 'audio');
-    const config = await this.credentials.resolve(job.environment, job.packId, 'elevenlabs');
+    const config = await this.jobCredentials(job, 'elevenlabs');
     const client = new ElevenLabsMediaClient(this.key(config));
     const directory = await mkdtemp(join(tmpdir(), 'jovita-music-edit-'));
     try {
@@ -1028,6 +1672,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
   }
 
   private async materializeVideoRequest(job: MediaJob, request: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const workflow = approvedVideoWorkflow(request);
     const frames: Array<Record<string, unknown>> = [];
     for (const [field, frameType] of [
       ['first_frame_attachment_id', 'first_frame'],
@@ -1049,13 +1694,36 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       const attachmentId = request[field];
       if (attachmentId === undefined) continue;
       if (typeof attachmentId !== 'string') throw new Error('Invalid video reference attachment');
-      const source = await this.sources.resolve(job.ownerId, attachmentId, kind);
+      let source = await this.sources.resolve(job.ownerId, attachmentId, kind);
       await this.validateProviderSource(source, kind, String(request.model));
+      if (workflow && kind === 'video') {
+        const directory = await mkdtemp(join(tmpdir(), 'jovita-remix-source-'));
+        try {
+          const path = join(directory, 'source');
+          await this.sources.downloadTo(source, path);
+          const probe = await this.processing.probe(path, 'video');
+          // Clips measured before rotation was read have their two sides the other way round.
+          const sides = (a?: number, b?: number) => [a, b].sort((x, y) => Number(x) - Number(y)).join('x');
+          if (source.size !== workflow.source.size || probe.durationMs !== workflow.source.durationMs
+            || sides(probe.width, probe.height) !== sides(workflow.source.width, workflow.source.height) || probe.hasAudio !== workflow.source.hasAudio)
+            throw new MediaRouteCompatibilityError('VIDEO_SOURCE_CHANGED', 'Source clip changed after its quote; no paid request was submitted');
+          // Phones record formats providers may refuse, or store portrait sideways. Providers get an upright MP4; the owner's clip stays as it is.
+          // A model that follows the clip's length can return a few frames less (Seedance: 4.71 s from 5.04 s). It gets the
+          // last frame held a little longer, and the result is cut back to the clip, so nothing of the performance is lost.
+          const target = workflow.durationMapping === 'explicit' ? workflow.seconds
+            : workflow.durationMapping === 'follow' ? Math.min(workflow.maxSeconds, (workflow.source.durationMs + 400) / 1000) : undefined;
+          const ready = await this.processing.providerCopy(path, probe, directory, target);
+          if (ready) {
+            const stored = await this.uploads.storeWorkerOutput(job.ownerId, { ...ready, kind: 'video', sourceKey: `${job.jobId}:remix-source` });
+            source = await this.sources.resolve(job.ownerId, String(stored.attachmentId), 'video');
+          }
+        } finally { await rm(directory, { recursive: true, force: true }); }
+      }
       references.push({ type, [property]: { url: source.url } });
     }
     const guideIds = request.reference_attachment_ids;
     if (guideIds !== undefined) {
-      if (!Array.isArray(guideIds) || guideIds.length < 1 || guideIds.length > 4 || frames.length) {
+      if (!Array.isArray(guideIds) || guideIds.length < 1 || guideIds.length > (workflow ? Math.min(8, workflow.maxReferences) : 4) || frames.length) {
         throw new Error('Invalid video guide references');
       }
       for (const entry of guideIds) {
@@ -1092,8 +1760,16 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       source_audio_attachment_id: _audio, keyframe_attachment_ids: _keyframes,
       reference_attachment_ids: _guides,
       schema_version: _schema, output_format: _format, real_person_consent: _consent,
-      audio_mode: _audioMode, ...rest
+      audio_mode: _audioMode, video_workflow: _workflow, ...rest
     } = request;
+    // Source-duration editors do not accept a generated duration/resolution. Internal allowance stays fixed.
+    if (workflow?.durationMapping === 'source') delete rest.duration;
+    // Talking videos last as long as the voice; the approved duration only bounds the price.
+    if (TALKING_VIDEO_MODELS.has(String(rest.model))) delete rest.duration;
+    if (workflow?.durationMapping === 'follow') rest.duration = -1;
+    // The clip's own sound is put back afterwards (or left out); a made-up soundtrack is wasted and can be refused.
+    if (workflow && workflow.audio === 'local-source') rest.generate_audio = false;
+    if (workflow?.resolution === 'source') delete rest.resolution;
     return {
       ...rest,
       ...(frames.length ? { frame_images: frames } : {}),
@@ -1117,13 +1793,15 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         && (probe.durationMs < 2_000 || probe.durationMs > 30_000)) {
         throw new Error('Seedance extension requires a 2-30 second source video');
       }
-      if (model === 'heygen/avatar-iv' && kind === 'audio' && probe.durationMs > 600_000) {
+      if (TALKING_VIDEO_MODELS.has(model) && kind === 'audio' && probe.durationMs > 600_000) {
         throw new Error('Avatar lip-sync audio cannot exceed ten minutes');
       }
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
 
   private async materializeSpeechRequest(job: MediaJob, request: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (request.reference_audio_attachment_id !== undefined || request.reference_video_attachment_id !== undefined
+      || request.reference_kept_attachment_id !== undefined) return this.materializeJobVoiceReference(job, request);
     const savedVoiceId = request.saved_voice_id;
     if (savedVoiceId === undefined) return request;
     if (typeof savedVoiceId !== 'string' || request.model !== 'fish-audio/s2.1-pro') throw new Error('Invalid saved voice route');
@@ -1143,6 +1821,58 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       return { ...rest, input_references: references };
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
+  /**
+   * Dubbing that keeps each speaker's own voice (founder: "Yes, with consent", 28 Nov 2026). The voice reference is a
+   * stretch of a recording THIS tool job made (for example the clip's vocal stem), taken only when the uploader ticked
+   * consent in the job's inputs. It is cut to 3-30 s, sent with this one request to Fish (stateless: nothing is saved at
+   * the provider), and never stored here: the excerpt lives only in a temporary folder that is removed straight after.
+   */
+  private async materializeJobVoiceReference(job: MediaJob, request: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (speechModelSpec(request.model).shape !== 'stateless-clone') {
+      throw new MediaRouteCompatibilityError('VOICE_REFERENCE_UNSUPPORTED', 'A voice reference works with fish-audio/s2.1-pro only');
+    }
+    if (request.saved_voice_id !== undefined || request.voice !== undefined) {
+      throw new MediaRouteCompatibilityError('VOICE_REFERENCE_UNSUPPORTED', 'Choose a voice reference, a saved voice or a preset, not several');
+    }
+    if (request.clone_consent !== true) {
+      throw new MediaRouteCompatibilityError('VOICE_CLONE_CONSENT_REQUIRED', 'The uploader must agree to the speakers\' voices being copied');
+    }
+    // One of: audio a media job of this tool job made (checked here); a file the tool job kept (ctx.keep), or the job's
+    // own uploaded clip (both vouched for by the server, which alone knows a job's kept files and inputs).
+    const fromVideo = request.reference_video_attachment_id !== undefined;
+    const fromKept = request.reference_kept_attachment_id !== undefined;
+    if (Number(fromVideo) + Number(fromKept) + Number(request.reference_audio_attachment_id !== undefined) !== 1) {
+      throw new MediaRouteCompatibilityError('VOICE_REFERENCE_INVALID', 'Give one voice reference: this job\'s audio, a kept file or its uploaded clip');
+    }
+    const attachmentId = fromVideo ? request.reference_video_attachment_id : fromKept ? request.reference_kept_attachment_id : request.reference_audio_attachment_id;
+    if (!job.toolJobId || typeof attachmentId !== 'string'
+      || (!fromVideo && !fromKept && !(await this.jobs.toolJobOwnsAsset(job.ownerId, job.environment, job.toolJobId, attachmentId)))) {
+      throw new MediaRouteCompatibilityError('VOICE_REFERENCE_NOT_JOB_OUTPUT', 'A voice reference must be audio this job made');
+    }
+    const transcript = request.reference_text;
+    if (transcript !== undefined && (typeof transcript !== 'string' || !transcript.trim() || transcript.length > 10_000)) {
+      throw new MediaRouteCompatibilityError('VOICE_REFERENCE_INVALID', 'The reference transcript must be 1-10,000 characters');
+    }
+    const source = await this.sources.resolve(job.ownerId, attachmentId, fromVideo ? 'video' : 'audio');
+    const directory = await mkdtemp(join(tmpdir(), 'jovita-job-voice-'));
+    try {
+      const sourcePath = join(directory, 'reference-source');
+      await this.sources.downloadTo(source, sourcePath);
+      const probe = await this.processing.probe(sourcePath, fromVideo ? 'video' : 'audio');
+      if (fromVideo && !probe.hasAudio) throw new MediaRouteCompatibilityError('VOICE_REFERENCE_INVALID', 'The clip has no sound to take a voice from');
+      const startMs = request.reference_start_ms === undefined ? 0 : Number(request.reference_start_ms);
+      const endMs = request.reference_end_ms === undefined ? Math.min(probe.durationMs, startMs + 30_000) : Number(request.reference_end_ms);
+      let excerpt: Awaited<ReturnType<MediaProcessingService['voiceExcerpt']>>;
+      try { excerpt = await this.processing.voiceExcerpt(sourcePath, directory, Math.round(startMs), Math.round(endMs)); }
+      catch (error) { throw new MediaRouteCompatibilityError('VOICE_REFERENCE_INVALID', error instanceof Error ? error.message : 'Invalid voice reference'); }
+      const bytes = await readFile(excerpt.path);
+      const references: Record<string, unknown>[] = [{ type: 'input_audio', input_audio: { data: `data:audio/mpeg;base64,${bytes.toString('base64')}` } }];
+      if (typeof transcript === 'string') references.push({ type: 'text', text: transcript.trim() });
+      const { reference_kept_attachment_id: _kept, reference_video_attachment_id: _video, reference_audio_attachment_id: _ref, reference_start_ms: _start, reference_end_ms: _end, reference_text: _text, clone_consent: _consent, ...rest } = request;
+      return { ...rest, input_references: references };
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  }
+
   private async persistPrepared(
     job: MediaJob,
     original: { path: string; fileName: string; mimeType: string; kind: 'audio' | 'video'; size: number; sha256: string },
@@ -1172,6 +1902,11 @@ export class MediaJobWorker implements OnApplicationBootstrap {
   private assertLiveVideoRoute(request: Record<string, unknown>, catalog: Record<string, unknown>[]): void {
     const endpoint = catalog.find(item => item.id === request.model);
     if (!endpoint) throw new MediaRouteCompatibilityError('VIDEO_ROUTE_UNAVAILABLE', 'Selected video route is currently unavailable');
+    if (request.video_workflow) {
+      try { assertLiveVideoWorkflow(request, endpoint); }
+      catch (error) { throw new MediaRouteCompatibilityError('VIDEO_REMIX_INCOMPATIBLE', error instanceof Error ? error.message : 'Remix route is no longer compatible'); }
+      return;
+    }
     const model = String(request.model);
     const resolution = String(request.resolution ?? '');
     const priceLimits: Record<string, { sku: string; maximum: number }> = {
@@ -1184,6 +1919,11 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       'minimax/hailuo-3:2K': { sku: 'duration_seconds', maximum: 0.30 },
       'minimax/hailuo-3-max:480p': { sku: 'duration_seconds_480p', maximum: 0.05 },
       'minimax/hailuo-3-max:768p': { sku: 'duration_seconds_768p', maximum: 0.08 },
+      // Create Video prices are set from these; a higher provider price pauses submission instead of selling at a loss.
+      'google/veo-3.1-lite:720p': { sku: 'duration_seconds_with_audio_720p', maximum: 0.05 },
+      'bytedance/seedance-2.0-fast:720p': { sku: 'video_tokens', maximum: 0.0000056 },
+      'kwaivgi/kling-v3.0-std:720p': { sku: 'duration_seconds_with_audio', maximum: 0.126 },
+      // Talking Avatars runs on Monid (Wan 2.7); its price guard is in dispatchMonidVideo.
     };
     const priceLimit = priceLimits[`${model}:${resolution}`];
     if (priceLimit) {
@@ -1194,7 +1934,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       }
     }
     for (const [field, value] of [
-      ['supported_durations', request.duration],
+      ['supported_durations', TALKING_VIDEO_MODELS.has(model) ? undefined : request.duration],
       ['supported_resolutions', request.resolution],
       ['supported_aspect_ratios', request.aspect_ratio],
     ] as const) {
@@ -1239,19 +1979,24 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       && model === 'bytedance/seedance-2.5' && typeof request.source_video_attachment_id !== 'string') {
       throw new Error('Seedance extension requires one source video');
     }
-    if (model === 'heygen/avatar-iv' && (typeof request.source_image_attachment_id !== 'string'
-      || typeof request.source_audio_attachment_id !== 'string')) {
-      throw new Error('Avatar IV requires one portrait and one audio reference');
+    if (TALKING_VIDEO_MODELS.has(model) && typeof request.source_audio_attachment_id !== 'string') {
+      throw new Error('A talking video needs one voice recording');
+    }
+    if (TALKING_VIDEO_MODELS.has(model) && typeof request.source_image_attachment_id !== 'string' && typeof request.source_video_attachment_id !== 'string') {
+      throw new Error('A talking video needs one portrait or short clip of the face');
     }
   }
   private assertLiveSpeechRoute(request: Record<string, unknown>, catalog: Record<string, unknown>[]): void {
     const endpoint = catalog.find(item => item.id === request.model);
-    if (!endpoint) throw new Error('Selected speech route is currently unavailable');
-    if (Array.isArray(endpoint.supported_voices) && !endpoint.supported_voices.includes(request.voice)) {
-      throw new Error('Selected speech voice is currently unavailable');
+    // Missing from the key's live list means this key cannot use the route (for example a BYOK-only model):
+    // fail once, like an unavailable video route, instead of retrying for minutes.
+    if (!endpoint) throw new MediaRouteCompatibilityError('SPEECH_ROUTE_UNAVAILABLE', 'Selected speech route is currently unavailable');
+    if (speechModelSpec(request.model).shape === 'preset-voice' && Array.isArray(endpoint.supported_voices) && !endpoint.supported_voices.includes(request.voice)) {
+      throw new MediaRouteCompatibilityError('SPEECH_VOICE_UNAVAILABLE', 'Selected speech voice is currently unavailable');
     }
   }
-  private isSpeechModel(model: string) { return model.startsWith('microsoft/') || model.startsWith('minimax/') || model === 'fish-audio/s2.1-pro'; }
+  private isSpeechModel(model: string) { return isSpeechModel(model); }
+  private isMonidAudio(job: MediaJob) { return job.provider === 'monid' && isMonidAudioModel(job.model); }
   private isDialogue(request: Record<string, unknown>) { return request.kind === 'audio' && request.model === 'fish-audio/s2.1-pro' && Array.isArray(request.segments); }
   private isElevenCompound(job: MediaJob, request: Record<string, unknown>) { return job.provider === 'elevenlabs' && request.kind === 'audio' && ['extend', 'remix', 'replace-section', 'insert-section'].includes(this.operation(job.operationId)); }
   private withoutInternal(request: Record<string, unknown>) {
@@ -1259,6 +2004,9 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     return payload;
   }
   private operation(operationId: string) { return operationId.split('-').slice(0, -1).join('-') || operationId; }
+  private usageSource(job: MediaJob): 'openrouter_usage' | 'monid_usage' | 'wiro_usage' | 'runware_usage' | 'account_tariff' {
+    return job.provider === 'openrouter' ? 'openrouter_usage' : job.provider === 'monid' ? 'monid_usage' : job.provider === 'wiro' ? 'wiro_usage' : job.provider === 'runware' ? 'runware_usage' : 'account_tariff';
+  }
   private key(config: Record<string, unknown>) { if (typeof config.apiKey !== 'string' || !config.apiKey.trim()) throw new Error('Provider credential missing'); return config.apiKey; }
   private tariffVersion(job: MediaJob, operationId: string) {
     return readElevenLabsTariff(job.pricingSnapshot, operationId).version;
