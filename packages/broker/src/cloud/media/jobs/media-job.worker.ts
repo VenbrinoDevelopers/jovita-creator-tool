@@ -1967,7 +1967,8 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       const modalities = endpoint.input_modalities;
       if (Array.isArray(modalities) && request.reference_attachment_ids.some(value => {
         const kind = value && typeof value === 'object' ? (value as Record<string, unknown>).kind : undefined;
-        return typeof kind !== 'string' || !modalities.includes(kind);
+        return typeof kind !== 'string' || !modalities.some(item =>
+          item === kind || (typeof item === 'object' && item !== null && (item as Record<string, unknown>).type === kind));
       })) {
         throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'Selected video route no longer supports the supplied reference type');
       }

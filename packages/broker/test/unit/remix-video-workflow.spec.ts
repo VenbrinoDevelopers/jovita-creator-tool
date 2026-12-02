@@ -28,6 +28,12 @@ describe('approved Remix payloads',()=>{
   expect(()=>assertLiveVideoWorkflow(base(),{...endpoint,pricing_skus:{duration_seconds:'0.14',reference_images:'0.04'}})).toThrow('pricing changed');
   expect(()=>assertLiveVideoWorkflow(base(),{...endpoint,supported_durations:[10]})).toThrow('duration');
  });
+ it('accepts both string and structured object input_modalities from OpenRouter',()=>{
+  expect(()=>assertLiveVideoWorkflow(base(),{...endpoint,input_modalities:['text','image','video']})).not.toThrow();
+  expect(()=>assertLiveVideoWorkflow(base(),{...endpoint,input_modalities:[{type:'text'},{type:'image',supported_inputs:{role:{type:'enum',values:['first_frame','last_frame']}}},{type:'video'},{type:'audio'}]})).not.toThrow();
+  expect(()=>assertLiveVideoWorkflow(base(),{...endpoint,input_modalities:[{type:'text'},{type:'image'}]})).toThrow('supplied references');
+  expect(()=>assertLiveVideoWorkflow(base(),{...endpoint,input_modalities:[{type:'text'},{type:'video'}]})).toThrow('supplied references');
+ });
  it('materializes all eight ordered reference images without dropping any',async()=>{
   const {instance,sources}=worker(),request=base();request.reference_attachment_ids=Array.from({length:8},(_,i)=>({kind:'image',attachment_id:`view-${8-i}`}));
   const result=await instance.materializeVideoRequest({ownerId:'owner'},request);

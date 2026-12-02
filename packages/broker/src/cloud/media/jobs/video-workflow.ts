@@ -60,6 +60,10 @@ export function approvedVideoWorkflow(request: Record<string, unknown>): Approve
     || Object.values(w.providerSkus).some(p => !Number.isFinite(p) || p < 0)) throw new Error('Remix billing has not been verified');
   return w;
 }
+function hasInputModality(modalities: unknown[], kind: string): boolean {
+  return modalities.some(item =>
+    item === kind || (typeof item === 'object' && item !== null && (item as Record<string, unknown>).type === kind));
+}
 export function assertLiveVideoWorkflow(request: Record<string, unknown>, endpoint: Record<string, unknown>): void {
   const w = approvedVideoWorkflow(request)!;
   if (!w) throw new Error('Missing Remix workflow');
@@ -75,7 +79,7 @@ export function assertLiveVideoWorkflow(request: Record<string, unknown>, endpoi
     throw new Error('Selected Remix route no longer supports this shape');
   if (w.resolution !== 'source' && (!Array.isArray(endpoint.supported_resolutions) || !endpoint.supported_resolutions.includes(w.resolution)))
     throw new Error('Selected Remix route no longer supports the requested resolution');
-  if (Array.isArray(endpoint.input_modalities) && (!endpoint.input_modalities.includes('video')
-    || ((request.reference_attachment_ids as unknown[] | undefined)?.length && !endpoint.input_modalities.includes('image'))))
+  if (Array.isArray(endpoint.input_modalities) && (!hasInputModality(endpoint.input_modalities, 'video')
+    || ((request.reference_attachment_ids as unknown[] | undefined)?.length && !hasInputModality(endpoint.input_modalities, 'image'))))
     throw new Error('Selected Remix route no longer supports the supplied references');
 }
