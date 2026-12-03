@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { SecretCryptoService } from '../../core/security/secret-crypto.service.js';
 import { MediaJob } from './media-job.schema.js';
-import { assertProviderTransition, mediaRequestHash, pollDelayMs, validateCost, type CostSource, type ProviderState } from './media-job.state.js';
+import { assertProviderTransition, MEDIA_RESULT_LIMIT_BYTES, mediaRequestHash, pollDelayMs, validateCost, type CostSource, type ProviderState } from './media-job.state.js';
 import { MEDIA_JOB_LEASE_MS } from './media-job-timing.js';
 
 const MAX_AUTOMATED_ATTEMPTS = 50;
@@ -132,7 +132,7 @@ export class MediaJobService {
     if (!stored?.resultEncrypted || !stored.terminalEvidenceHash) return null;
     try {
       const result = JSON.parse(this.crypto.decrypt(stored.resultEncrypted)) as Record<string, unknown>;
-      if (mediaRequestHash(result) !== stored.terminalEvidenceHash
+      if (mediaRequestHash(result, MEDIA_RESULT_LIMIT_BYTES) !== stored.terminalEvidenceHash
         || result.rejected !== true || !Number.isSafeInteger(result.status)) return null;
       return {
         status: Number(result.status),
@@ -335,7 +335,7 @@ export class MediaJobService {
     if (failureCode !== undefined && !/^[A-Z][A-Z0-9_]{0,79}$/.test(failureCode)) {
       throw new ConflictException('Invalid media terminal failure code');
     }
-    const hash = mediaRequestHash(result);
+    const hash = mediaRequestHash(result, MEDIA_RESULT_LIMIT_BYTES);
     if (job.terminalEvidenceHash) {
       if (job.terminalEvidenceHash !== hash || job.providerState !== state) throw new ConflictException('Conflicting terminal evidence');
       return job;

@@ -145,12 +145,16 @@ export class MediaProcessingService {
     };
   }
 
-  async transcriptionInput(inputPath: string, outputPath: string): Promise<ProcessedMediaFile> {
+  /** Mono 16 kHz speech audio: lossless FLAC by default; 64 kbps MP3 for long sources whose FLAC would pass the provider's size limit. */
+  async transcriptionInput(inputPath: string, outputPath: string, format: 'flac' | 'mp3' = 'flac'): Promise<ProcessedMediaFile> {
+    const codec = format === 'mp3' ? ['-c:a', 'libmp3lame', '-b:a', '64k'] : ['-c:a', 'flac'];
     await this.run(this.ffmpeg(), [
-      '-nostdin', '-y', '-i', inputPath, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'flac', outputPath,
+      '-nostdin', '-y', '-i', inputPath, '-vn', '-ac', '1', '-ar', '16000', ...codec, outputPath,
     ], 300_000);
     await this.probe(outputPath, 'audio');
-    return this.receipt(outputPath, 'transcription.flac', 'audio/flac', 'audio');
+    return format === 'mp3'
+      ? this.receipt(outputPath, 'transcription.mp3', 'audio/mpeg', 'audio')
+      : this.receipt(outputPath, 'transcription.flac', 'audio/flac', 'audio');
   }
 
   /**
@@ -328,9 +332,10 @@ export class MediaProcessingService {
     return this.receipt(output, 'silent-video.mp4', 'video/mp4', 'video');
   }
 
-  async probe(path: string, kind: 'audio' | 'video', expectedDurationSeconds?: number): Promise<ProbedMedia> {
+  /** `maxSeconds` overrides the default length cap (10 min video, 30 min audio): speech-to-text reads up to 30 min of a video's soundtrack. */
+  async probe(path: string, kind: 'audio' | 'video', expectedDurationSeconds?: number, maxSeconds?: number): Promise<ProbedMedia> {
     const raw = await this.run(this.ffprobe(), ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', path], 60_000);
-    return parseProbeDocument(JSON.parse(raw), kind, expectedDurationSeconds);
+    return parseProbeDocument(JSON.parse(raw), kind, expectedDurationSeconds, maxSeconds);
   }
 
   private async receipt(path: string, fileName: string, mimeType: string, kind: 'audio' | 'video' | 'image'): Promise<ProcessedMediaFile> {
@@ -386,7 +391,7 @@ export class MediaProcessingService {
   private ffprobe(): string { return String(process.env.JOVITA_FFPROBE_PATH ?? 'ffprobe').trim(); }
 }
 
-export function parseProbeDocument(value: unknown, kind: 'audio' | 'video', expectedDurationSeconds?: number): ProbedMedia {
+export function parseProbeDocument(value: unknown, kind: 'audio' | 'video', expectedDurationSeconds?: number, maxSeconds?: number): ProbedMedia {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Malformed media probe result');
   const document = value as ProbeDocument;
   const streams = Array.isArray(document.streams) ? document.streams : [];
@@ -400,7 +405,7 @@ export function parseProbeDocument(value: unknown, kind: 'audio' | 'video', expe
   const durationSeconds = Number(document.format?.duration ?? video?.duration ?? audio?.duration);
   const videoSeconds = Number(video?.duration);
   const videoStart = Number(video?.start_time ?? 0);
-  const maximum = kind === 'video' ? 10 * 60 : 30 * 60;
+  const maximum = maxSeconds ?? (kind === 'video' ? 10 * 60 : 30 * 60);
   if (!Number.isFinite(durationSeconds) || durationSeconds <= 0 || durationSeconds > maximum) throw new Error('Media duration is invalid');
   if (expectedDurationSeconds !== undefined) {
     if (!Number.isFinite(expectedDurationSeconds) || expectedDurationSeconds <= 0) throw new Error('Expected media duration is invalid');

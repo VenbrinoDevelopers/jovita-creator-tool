@@ -20,8 +20,11 @@ export function assertProviderTransition(from: ProviderState, to: ProviderState)
   if (!transitions[from]?.includes(to)) throw new Error(`Invalid media job transition: ${from} -> ${to}`);
 }
 
+/** Results can be far larger than requests: a 30-minute word-timed transcript is several hundred KB. */
+export const MEDIA_RESULT_LIMIT_BYTES = 4 * 1024 * 1024;
+
 /** Hash validated JSON, not insertion order. Arrays (dialogue, frames) retain order. */
-export function mediaRequestHash(value: unknown): string {
+export function mediaRequestHash(value: unknown, limitBytes = 256 * 1024): string {
   function canonical(item: unknown, depth = 0): string {
     if (depth > 32) throw new Error('Media request nesting exceeds limit');
     if (item === null || typeof item === 'boolean' || typeof item === 'string') return JSON.stringify(item);
@@ -33,7 +36,7 @@ export function mediaRequestHash(value: unknown): string {
     throw new Error('Media requests must contain finite JSON values');
   }
   const json = canonical(value);
-  if (Buffer.byteLength(json) > 256 * 1024) throw new Error('Media request exceeds limit; use private asset references');
+  if (Buffer.byteLength(json) > limitBytes) throw new Error('Media request exceeds limit; use private asset references');
   return createHash('sha256').update(json).digest('hex');
 }
 

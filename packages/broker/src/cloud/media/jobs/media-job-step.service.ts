@@ -4,7 +4,7 @@ import type { Model } from 'mongoose';
 import { createHash, randomUUID } from 'node:crypto';
 import { SecretCryptoService } from '../../core/security/secret-crypto.service.js';
 import { MediaJobStep, type MediaJobStepDocument, type MediaJobStepState } from './media-job-step.schema.js';
-import { mediaRequestHash } from './media-job.state.js';
+import { MEDIA_RESULT_LIMIT_BYTES, mediaRequestHash } from './media-job.state.js';
 
 export interface CreateMediaJobStep {
   jobId: string;
@@ -155,7 +155,7 @@ export class MediaJobStepService {
     result: Record<string, unknown>,
     extra: Record<string, unknown> = {},
   ): Promise<MediaJobStep> {
-    const terminalEvidenceHash = mediaRequestHash(result);
+    const terminalEvidenceHash = mediaRequestHash(result, MEDIA_RESULT_LIMIT_BYTES);
     if (step.terminalEvidenceHash && step.state === state) {
       if (step.terminalEvidenceHash !== terminalEvidenceHash) throw new ConflictException('Conflicting media step evidence');
       return step;

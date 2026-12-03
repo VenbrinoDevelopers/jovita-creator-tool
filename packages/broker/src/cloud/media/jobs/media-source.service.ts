@@ -5,6 +5,18 @@ import { UploadsService } from '../uploads/uploads.service.js';
 
 export type MediaSourceKind = 'image' | 'audio' | 'video';
 
+/** A source that can never be used as sent (wrong kind, too long, failed its checksum): retrying cannot help. */
+export class MediaSourceRejectedError extends BadRequestException {
+  constructor(readonly code: string, message: string) { super(message); }
+}
+
+/** Longest source each kind accepts. Transcription reads only the soundtrack, so a video gets the audio limit there. */
+const MAX_DURATION_MS: Record<'audio' | 'video' | 'transcription', number> = {
+  video: 10 * 60_000,
+  audio: 30 * 60_000,
+  transcription: 30 * 60_000,
+};
+
 export interface ResolvedMediaSource {
   attachmentId: string;
   kind: MediaSourceKind;
@@ -34,19 +46,17 @@ const LIMIT: Record<MediaSourceKind, number> = {
 export class MediaSourceService {
   constructor(private readonly uploads: UploadsService) {}
 
-  async resolve(ownerId: string, attachmentId: string, expected: MediaSourceKind): Promise<ResolvedMediaSource> {
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$/.test(attachmentId)) throw new BadRequestException('Invalid media source');
+  async resolve(ownerId: string, attachmentId: string, expected: MediaSourceKind, purpose?: 'transcription'): Promise<ResolvedMediaSource> {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$/.test(attachmentId)) throw new MediaSourceRejectedError('SOURCE_INVALID', 'Invalid media source');
     const source = await this.uploads.resolveRuntimeAttachment(ownerId, attachmentId);
     if (!source?.url || source.kind !== expected || !MIME[expected].has(String(source.mimeType))
       || !Number.isSafeInteger(Number(source.size)) || Number(source.size) < 1 || Number(source.size) > LIMIT[expected]
       || typeof source.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(source.sha256)) {
-      throw new BadRequestException('Private media source is unavailable or unsupported');
+      throw new MediaSourceRejectedError('SOURCE_UNSUPPORTED', 'Private media source is unavailable or unsupported');
     }
-    if (expected === 'video' && source.durationMs !== undefined && source.durationMs > 10 * 60_000) {
-      throw new BadRequestException('Video source exceeds ten minutes');
-    }
-    if (expected === 'audio' && source.durationMs !== undefined && source.durationMs > 30 * 60_000) {
-      throw new BadRequestException('Audio source exceeds thirty minutes');
+    const maxMs = expected === 'image' ? undefined : MAX_DURATION_MS[purpose ?? expected];
+    if (maxMs !== undefined && source.durationMs !== undefined && source.durationMs > maxMs) {
+      throw new MediaSourceRejectedError('SOURCE_TOO_LONG', `${expected === 'video' ? 'Video' : 'Audio'} source exceeds ${maxMs / 60_000} minutes`);
     }
     return {
       attachmentId,
@@ -63,15 +73,18 @@ export class MediaSourceService {
   }
 
   async downloadTo(source: ResolvedMediaSource, destination: string, signal?: AbortSignal): Promise<void> {
+    // At least 1 MB/s: a fixed minute cut off large videos on a slow link.
+    const timeoutMs = Math.max(60_000, Math.ceil(source.size / (1024 * 1024)) * 1000);
     const response = await fetch(source.url, {
       redirect: 'error',
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
     });
-    if (!response.ok || !response.body) throw new BadRequestException('Private media source could not be read');
+    // Storage hiccups are worth another try, so this one is not a rejection.
+    if (!response.ok || !response.body) throw new Error('Private media source could not be read');
     const declared = response.headers.get('content-length');
     if (declared !== null && Number(declared) !== source.size) {
       await response.body.cancel();
-      throw new BadRequestException('Private media source size changed');
+      throw new MediaSourceRejectedError('SOURCE_CHANGED', 'Private media source size changed');
     }
     const file = await open(destination, 'wx', 0o600);
     const reader = response.body.getReader();
@@ -83,7 +96,7 @@ export class MediaSourceService {
         const chunk = await reader.read();
         if (chunk.done) break;
         size += chunk.value.byteLength;
-        if (size > source.size) throw new BadRequestException('Private media source exceeded its declared size');
+        if (size > source.size) throw new MediaSourceRejectedError('SOURCE_CHANGED', 'Private media source exceeded its declared size');
         if (signature.length < 16) signature = Buffer.concat([signature, Buffer.from(chunk.value)]).subarray(0, 16);
         digest.update(chunk.value);
         await file.writeFile(chunk.value);
@@ -91,10 +104,10 @@ export class MediaSourceService {
       await file.sync();
       await file.close();
       if (size !== source.size || digest.digest('hex') !== source.sha256) {
-        throw new BadRequestException('Private media source failed checksum validation');
+        throw new MediaSourceRejectedError('SOURCE_CHANGED', 'Private media source failed checksum validation');
       }
       if (!validMediaSourceSignature(source.mimeType, signature)) {
-        throw new BadRequestException('Private media source signature does not match its media type');
+        throw new MediaSourceRejectedError('SOURCE_UNSUPPORTED', 'Private media source signature does not match its media type');
       }
     } catch (error) {
       await file.close().catch(() => {});

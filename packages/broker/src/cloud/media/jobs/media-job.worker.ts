@@ -19,7 +19,7 @@ import { AttachmentReservationException, UploadsService } from '../uploads/uploa
 import type { MediaJob } from './media-job.schema.js';
 import { ProviderOutcomeUnknownError } from '../../saas-store/capabilities/capability-operation.types.js';
 import { MediaProcessingService, type PreparedMedia, type ProcessedMediaFile } from './media-processing.service.js';
-import { MediaSourceService, type ResolvedMediaSource } from './media-source.service.js';
+import { MediaSourceRejectedError, MediaSourceService, type ResolvedMediaSource } from './media-source.service.js';
 import { VoiceLibraryService } from '../voice-library/voice-library.service.js';
 import { MediaJobStepService } from './media-job-step.service.js';
 import { MediaArchiveService } from './media-archive.service.js';
@@ -198,7 +198,8 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         await this.settle(job);
         return;
       }
-      if (error instanceof MediaRouteCompatibilityError && job.providerState === 'queued') {
+      // Nothing was sent to a provider yet and the source can never work as given: fail now instead of retrying every few seconds.
+      if ((error instanceof MediaRouteCompatibilityError || error instanceof MediaSourceRejectedError) && job.providerState === 'queued') {
         job = await this.jobs.terminal(job, 'failed', { code: error.code, rejected: true, reason: error.message }, error.code);
         job = await this.jobs.measure(job, 0, this.usageSource(job));
         await this.settle(job);
@@ -1356,26 +1357,33 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     const expected = sourceField === 'source_audio_attachment_id' ? 'audio' : 'video';
     const sourceId = request[sourceField];
     if (typeof sourceId !== 'string') throw new Error('Invalid transcription source');
-    const source = await this.sources.resolve(job.ownerId, sourceId, expected);
+    const source = await this.sources.resolve(job.ownerId, sourceId, expected, 'transcription');
     const directory = await mkdtemp(join(tmpdir(), 'jovita-transcription-input-'));
     try {
       const inputPath = join(directory, expected === 'audio' ? 'source-audio' : 'source-video');
       const flacPath = join(directory, 'source.flac');
       await this.sources.downloadTo(source, inputPath);
       if (job.toolJobId) {
-        const probe = await this.processing.probe(inputPath, expected);
+        const probe = await this.processing.probe(inputPath, expected, undefined, 30 * 60);
         const allowance = job.pricingSnapshot.allowance as { units?: number } | undefined;
         if (!allowance?.units || probe.durationMs > allowance.units * 60000) throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'Source media exceeds approved minutes');
       }
-      const normalized = await this.processing.transcriptionInput(inputPath, flacPath);
-      if (normalized.size > 24 * 1024 * 1024) throw new Error('Normalized transcription input exceeds provider limits');
-      const bytes = await readFile(flacPath);
+      const limit = 24 * 1024 * 1024;
+      let audioPath = flacPath, audioFormat: 'flac' | 'mp3' = 'flac';
+      let normalized = await this.processing.transcriptionInput(inputPath, flacPath);
+      if (normalized.size > limit) {
+        // About 11 minutes of speech fits as FLAC; longer sources go as 64 kbps MP3 (about 50 minutes fit).
+        audioPath = join(directory, 'source.mp3'); audioFormat = 'mp3';
+        normalized = await this.processing.transcriptionInput(inputPath, audioPath, 'mp3');
+      }
+      if (normalized.size > limit) throw new MediaRouteCompatibilityError('SOURCE_TOO_LONG', 'Normalized transcription input exceeds provider limits');
+      const bytes = await readFile(audioPath);
       const timestamps = String(request.timestamps ?? 'segment');
       return {
         kind: 'transcript',
         route_id: request.route_id,
         model: request.model,
-        input_audio: { data: bytes.toString('base64'), format: 'flac' },
+        input_audio: { data: bytes.toString('base64'), format: audioFormat },
         response_format: 'verbose_json',
         timestamp_granularities: timestamps === 'word' ? ['segment', 'word'] : timestamps === 'segment' ? ['segment'] : [],
         ...(String(request.model).startsWith('deepgram/') ? { provider: { options: { deepgram: {
