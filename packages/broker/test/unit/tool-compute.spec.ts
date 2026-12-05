@@ -13,7 +13,7 @@ function fixture() {
     updateOne: (scope: any, update: any) => ({ exec: async () => Object.assign(records.get(scopeKey(scope)), update.$set) }),
   };
   const media = { submit: vi.fn(async () => ({ jobId: 'media_native123', providerState: 'queued' })),
-    get: vi.fn(async () => ({ jobId: 'media_native123', toolJobId: 'job_native123', providerState: 'running' })), cancel: vi.fn() };
+    get: vi.fn(async () => ({ jobId: 'media_native123', toolJobId: 'job_native123', providerState: 'running' })), cancel: vi.fn(), providerRejectionDetails: vi.fn(async () => null) };
   const provider = { invokeTool: vi.fn(async () => ({ result: { choices: [{ message: { content: 'Ready' } }] }, providerCostMicros: 10 })) };
   const uploads = { resolveProviderResource: vi.fn(async () => ({kind:'image',url:'https://owned.example/reference.png'})), findProviderResource: vi.fn(async () => undefined), storeWorkerOutput: vi.fn(async (_owner: string, staged: any) => ({...staged,attachmentId:'att_generated'})) };
   const service = new ToolComputeService(media as never, provider as never, uploads as never, { encrypt: (s: string) => s, decrypt: (s: string) => s } as never, calls as never, {} as never);
@@ -67,6 +67,14 @@ describe('native tool compute', () => {
       assetState: 'pending', assetIds: [], deadLetteredAt: new Date(), failureCode: 'RETRY_LIMIT_EXCEEDED' } as any);
     const status = await service.follow({ ownerId: 'buyer', environment: 'testing', jobId: 'job_native123', mediaJobId: 'media_native123', action: 'status' }) as any;
     expect(status).toMatchObject({ status: 'failed', errorCode: 'RETRY_LIMIT_EXCEEDED' });
+  });
+  it('tells the tool only the HTTP status of a provider refusal, so it can wait out a 402 credit hold', async () => {
+    const { service, media } = fixture();
+    media.get.mockResolvedValue({ jobId: 'media_native123', toolJobId: 'job_native123', providerState: 'failed', operationId: 'generate',
+      assetState: 'pending', assetIds: [], failureCode: 'PROVIDER_REJECTED' } as any);
+    (media as any).providerRejectionDetails.mockResolvedValue({ status: 402, message: 'would exceed your available credits' });
+    const status = await service.follow({ ownerId: 'buyer', environment: 'testing', jobId: 'job_native123', mediaJobId: 'media_native123', action: 'status' }) as any;
+    expect(status).toEqual({ status: 'failed', attachmentIds: [], errorCode: 'PROVIDER_REJECTED', provider_rejection: { status: 402 } });
   });
   it('uses native model execution and returns a cached synchronous result on retry', async () => {
     const { service, provider } = fixture();

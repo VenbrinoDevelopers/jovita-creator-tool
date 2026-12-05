@@ -286,7 +286,10 @@ export class ToolComputeService {
       }
       return { status, attachmentIds, errorCode: job.failureCode, links, ...(stems ? { stems } : {}) };
     }
-    return { status, attachmentIds, errorCode: job.failureCode, ...(stems ? { stems } : {}) };
+    // A provider refusal tells the tool its HTTP status only (402 = credit held by other in-flight videos, so wait and retry).
+    const rejection = status === 'failed' ? await this.media.providerRejectionDetails(job) : null;
+    return { status, attachmentIds, errorCode: job.failureCode, ...(rejection ? { provider_rejection: { status: rejection.status } } : {}),
+      ...(stems ? { stems } : {}) };
   }
 
   /** `01-vocals.mp3` → `vocals`, in the same order as the attachment ids. */

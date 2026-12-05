@@ -16,8 +16,11 @@ const VIDEO_MODELS = new Set([
   'bytedance/seedance-2.5-flash', 'bytedance/seedance-2.0-fast',
   'google/gemini-omni-1.2-flash', 'google/gemini-omni-1.1-flash',
   'black-forest-labs/flux-video-edit', 'alibaba/wan-3.0',
-  // Create Video (23 Nov 2026). No HeyGen models (founder's decision, 23 Nov 2026).
+  // Create Video (23 Nov 2026).
   'google/veo-3.1-lite', 'kwaivgi/kling-v3.0-std',
+  // HeyGen talking video (photo + our own voice), allowed from 5 Dec 2026 for the AI Podcast test (founder dropped the
+  // 23 Nov "no HeyGen models" rule: "go ahead with heygen test, drop the old rule").
+  'heygen/heygen-avatar-6-turbo',
 ]);
 // Speech models and their request shapes live in speech-models.ts.
 const SPEECH_MODELS = new Set(Object.keys(SPEECH_MODEL_SPECS));

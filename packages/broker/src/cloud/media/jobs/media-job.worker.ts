@@ -30,7 +30,8 @@ import { readElevenLabsTariff } from './media-provider-tariffs.js';
  * Lip-synced talking-head models: a portrait plus a voice; the voice sets the video's length.
  * HeyGen was removed on 23 Nov 2026 (founder's decision); Talking Avatars runs on Alibaba Wan 2.7 through Monid.
  */
-const TALKING_VIDEO_MODELS = new Set(['alibaba/wan2.7-i2v']);
+// A picture plus a voice recording gives a lip-synced video as long as the voice. Wan runs on Monid, HeyGen on OpenRouter.
+const TALKING_VIDEO_MODELS = new Set(['alibaba/wan2.7-i2v', 'heygen/heygen-avatar-6-turbo']);
 
 export class MediaRouteCompatibilityError extends Error {
   constructor(readonly code: string, message: string) {
@@ -321,9 +322,13 @@ export class MediaJobWorker implements OnApplicationBootstrap {
             await this.jobs.saveAudioResult(job, bytes, evidence);
             job = await this.jobs.transition(job, 'running', generated.generationId ?? undefined);
             job = await this.jobs.terminal(job, 'succeeded', evidence);
-            const micros = generated.generationId ? await client.generationCost(generated.generationId) : null;
+            // Hand the voice over first: OpenRouter's cost record for a speech generation can take minutes to appear
+            // (404 until then), and a tool waiting on its voice must not time out over bookkeeping. The cost is
+            // measured on a later lease (recoverSynchronousPersistence) before the job settles.
+            job = await this.persistSpeechAudio(job, bytes, format);
+            const micros = generated.generationId ? await this.speechCostIfReady(client, generated.generationId) : null;
             if (micros !== null) job = await this.jobs.measure(job, micros, 'openrouter_usage');
-            return this.persistSpeechAudio(job, bytes, format);
+            return job;
           } finally { await rm(directory, { recursive: true, force: true }); }
         } catch (error) {
           // A response was already received from the paid synchronous POST.
@@ -1134,18 +1139,21 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     if (this.isRecoverableOpenRouterAudio(job)) {
       const saved = await this.jobs.readAudioResult(job);
       if (saved) {
+        // The saved audio goes to the tool first; the cost lookup only gates settlement, never delivery.
+        if (job.assetState !== 'ready') {
+          job = job.model.startsWith('google/lyria-3-')
+            ? await this.persistLyriaAudio(job, request, saved.bytes, String(saved.evidence.audio_format))
+            : await this.persistSpeechAudio(job, saved.bytes, saved.evidence.audio_format === 'wav' ? 'wav' : 'mp3');
+        }
         if (job.providerCostMicros === null) {
           let micros = openRouterMediaCost(saved.evidence);
           if (micros === null && job.providerRequestId) {
             const config = await this.jobCredentials(job, 'openrouter');
-            micros = await new OpenRouterMediaClient(this.key(config)).generationCost(job.providerRequestId);
+            micros = await this.speechCostIfReady(new OpenRouterMediaClient(this.key(config)), job.providerRequestId);
           }
           if (micros !== null) job = await this.jobs.measure(job, micros, 'openrouter_usage');
         }
-        if (job.assetState === 'ready') return job;
-        return job.model.startsWith('google/lyria-3-')
-          ? this.persistLyriaAudio(job, request, saved.bytes, String(saved.evidence.audio_format))
-          : this.persistSpeechAudio(job, saved.bytes, saved.evidence.audio_format === 'wav' ? 'wav' : 'mp3');
+        return job;
       }
     }
     if (job.provider === 'elevenlabs' && ['generate', 'score-video'].includes(this.operation(job.operationId))) {
@@ -1194,6 +1202,15 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         'account_tariff', this.tariffVersion(job, operation), duration);
     }
     return this.jobs.assetFailed(job, 'PROVIDER_RESULT_PERSISTENCE_LOST');
+  }
+
+  /** OpenRouter's cost for a finished synchronous generation, or null while its record is not there yet (404). */
+  private async speechCostIfReady(client: OpenRouterMediaClient, generationId: string): Promise<number | null> {
+    try { return await client.generationCost(generationId); }
+    catch (error) {
+      if (error instanceof MediaProviderRejection && error.status === 404) return null;
+      throw error;
+    }
   }
 
   private isRecoverableOpenRouterAudio(job: MediaJob): boolean {
@@ -1929,6 +1946,8 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       'minimax/hailuo-3-max:768p': { sku: 'duration_seconds_768p', maximum: 0.08 },
       // Create Video prices are set from these; a higher provider price pauses submission instead of selling at a loss.
       'google/veo-3.1-lite:720p': { sku: 'duration_seconds_with_audio_720p', maximum: 0.05 },
+      // AI Podcast talking shots (5 Dec 2026): $0.05 a second at 1080p on OpenRouter.
+      'heygen/heygen-avatar-6-turbo:1080p': { sku: 'duration_seconds_1080p', maximum: 0.05 },
       'bytedance/seedance-2.0-fast:720p': { sku: 'video_tokens', maximum: 0.0000056 },
       'kwaivgi/kling-v3.0-std:720p': { sku: 'duration_seconds_with_audio', maximum: 0.126 },
       // Talking Avatars runs on Monid (Wan 2.7); its price guard is in dispatchMonidVideo.
