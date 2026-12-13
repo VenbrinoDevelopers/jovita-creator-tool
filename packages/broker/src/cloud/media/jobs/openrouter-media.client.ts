@@ -21,6 +21,8 @@ const VIDEO_MODELS = new Set([
   // HeyGen talking video (photo + our own voice), allowed from 5 Dec 2026 for the AI Podcast test (founder dropped the
   // 23 Nov "no HeyGen models" rule: "go ahead with heygen test, drop the old rule").
   'heygen/heygen-avatar-6-turbo',
+  // Create Video (9 Dec 2026): Alibaba HappyWan and its faster Prime, 2-45 s, 480p/720p/1080p, first and last frame.
+  'alibaba/happywan', 'alibaba/happywan-prime',
 ]);
 // Speech models and their request shapes live in speech-models.ts.
 const SPEECH_MODELS = new Set(Object.keys(SPEECH_MODEL_SPECS));

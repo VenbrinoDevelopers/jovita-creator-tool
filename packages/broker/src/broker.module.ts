@@ -1,5 +1,7 @@
 import { ToolImageProviderService } from './tools/tool-image-provider.service.js';
 import { ToolMonidService } from './tools/tool-monid.service.js';
+import { ToolRunwareImageService } from './tools/tool-runware-image.service.js';
+import { ToolRunwareUpscaleService } from './tools/tool-runware-upscale.service.js';
 import { ToolStockService } from './tools/tool-stock.service.js';
 import { ToolComputeController } from './tools/tool-compute.controller.js';
 import { ToolComputeService } from './tools/tool-compute.service.js';
@@ -73,7 +75,7 @@ import { BrokerProviderProfile, BrokerProviderProfileSchema,
     ScheduleModule.forRoot(),
   ],
   controllers: [ToolComputeController, BrokerHealthController, BrokerController, BrokerResourceController],
-  providers: [ToolComputeService, ToolImageProviderService, ToolMonidService, ToolStockService,
+  providers: [ToolComputeService, ToolImageProviderService, ToolMonidService, ToolStockService, ToolRunwareImageService, ToolRunwareUpscaleService,
     { provide: Redis, useFactory: () => new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379') },
     RedisService, CloudCallbackClient, GatewayBridgeService, MiniappInvocationService,
     BrokerAuthGuard, SecretCryptoService, BrokerCatalogService, MiniappProviderCredentialService,

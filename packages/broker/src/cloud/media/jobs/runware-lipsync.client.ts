@@ -159,6 +159,23 @@ export class RunwareClient {
     if (state === 'failed') throw new MediaProviderRejection(400, typeof item.code === 'string' ? item.code : undefined, typeof item.message === 'string' ? item.message.slice(0, 500) : undefined);
   }
 
+  /**
+   * A synchronous task (background removal of one picture): the finished row, or a rejection. A lost answer is an
+   * unknown outcome and is never resent.
+   */
+  async runSync(task: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const taskUUID = String(task.taskUUID);
+    const { json } = await this.post([task], true, signal);
+    const errors = (Array.isArray(json.errors) ? json.errors : []).map(object);
+    if (errors.length) {
+      const error = errors[0]!;
+      throw new MediaProviderRejection(400, typeof error.code === 'string' ? error.code.slice(0, 80) : undefined, typeof error.message === 'string' ? error.message.replace(/https?:\/\/\S+/gi, '[URL]').slice(0, 500) : undefined);
+    }
+    const row = (Array.isArray(json.data) ? json.data : []).map(object).find(item => item.taskUUID === taskUUID);
+    if (!row) throw new ProviderOutcomeUnknownError('Runware did not return the task result');
+    return row;
+  }
+
   /** The task as Runware reports it now. */
   async status(taskUUID: string, signal?: AbortSignal): Promise<{ state: RunwareTaskState; item: Record<string, unknown> }> {
     if (!UUID.test(taskUUID)) throw new Error('Invalid Runware task id');

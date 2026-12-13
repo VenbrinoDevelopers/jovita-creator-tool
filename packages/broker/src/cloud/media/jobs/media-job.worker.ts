@@ -11,8 +11,10 @@ import { ElevenLabsMediaClient } from './elevenlabs-media.client.js';
 import { WiroVideoClient, isWiroVideoModel, wiroChargedMicros, wiroCostCapMicros, wiroCredentials, wiroRequestFromPayload, wiroVideoEvidence, wiroVideoInput, wiroVideoRoute, wiroVideoState } from './wiro-video.client.js';
 import { isSpeechModel, speechModelSpec, speechProviderPayload } from './speech-models.js';
 import { RunwareClient, isRunwareLipsyncModel, runwareCostMicros, runwareEvidence, runwareLipsyncRoute, runwareLipsyncTask } from './runware-lipsync.client.js';
+import { isRunwareBackgroundVideoModel, runwareBackgroundVideoRoute, runwareBackgroundVideoTask } from './runware-background.client.js';
+import { isRunwareUpscaleVideoModel, runwareUpscaleCapMicros, runwareUpscaleVideoRoute, runwareUpscaleVideoTask } from './runware-upscale.client.js';
 import { MonidAudioClient, isMonidAudioModel, monidAudioBody, monidAudioEvidence, monidAudioRoute, monidAudioState, monidListedMicrosPerUnit, monidTextUnits } from './monid-audio.client.js';
-import { MonidVideoClient, type MonidVideoRoute, isMonidVideoModel, monidListedMicrosPerSecond, monidRunCostMicros, monidTalkingSeconds, monidVideoEvidence, monidVideoRoute, monidVideoState } from './monid-video.client.js';
+import { MONID_EDIT_MAX_REFERENCES, MonidVideoClient, type MonidVideoRoute, isMonidVideoModel, monidListedMicrosPerSecond, monidRunCostMicros, monidTalkingSeconds, monidVideoEvidence, monidVideoRoute, monidVideoState } from './monid-video.client.js';
 import { MiniappProviderCredentialService } from '../../saas-store/miniapp-provider-credential.service.js';
 import { MiniappInvocationService } from '../../saas-store/miniapp-invocation.service.js';
 import { AttachmentReservationException, UploadsService } from '../uploads/uploads.service.js';
@@ -32,6 +34,60 @@ import { readElevenLabsTariff } from './media-provider-tariffs.js';
  */
 // A picture plus a voice recording gives a lip-synced video as long as the voice. Wan runs on Monid, HeyGen on OpenRouter.
 const TALKING_VIDEO_MODELS = new Set(['alibaba/wan2.7-i2v', 'heygen/heygen-avatar-6-turbo']);
+/**
+ * Create Video references (9 Dec 2026): Alibaba HappyWan's reference-to-video takes up to 50 pictures, 10 clips and
+ * 10 sound clips as `input_references` (frames win when both are sent, so a run sends one or the other).
+ */
+/** HappyWan's tasks: generate (default), edit a clip by instruction (follows its length), extend a clip. */
+const HAPPYWAN_MODELS = new Set(['alibaba/happywan', 'alibaba/happywan-prime']);
+const HAPPYWAN_TASKS = new Set(['generate', 'edit', 'extend']);
+/** The most OpenRouter may charge per second of a HappyWan input clip (edit, extend or reference clips). */
+const HAPPYWAN_INPUT_VIDEO_LIMITS: Readonly<Record<string, number>> = {
+  'alibaba/happywan:480p': 0.05, 'alibaba/happywan:720p': 0.1, 'alibaba/happywan:1080p': 0.2,
+  'alibaba/happywan-prime:480p': 0.0408, 'alibaba/happywan-prime:720p': 0.084, 'alibaba/happywan-prime:1080p': 0.168,
+};
+/** A HappyWan edit or extend: the result's length follows the input clip, so it is not held to the approved seconds. */
+export function happyWanSourceTask(request: Record<string, unknown>): 'edit' | 'extend' | undefined {
+  return HAPPYWAN_MODELS.has(String(request.model)) && (request.task === 'edit' || request.task === 'extend') ? request.task : undefined;
+}
+/** Checks a HappyWan task: edit and extend need one input clip. Throws a plain message. */
+export function assertHappyWanTask(request: Record<string, unknown>): void {
+  // Other models' own task fields (for example Gemini Omni's) are checked by OpenRouter.
+  if (!HAPPYWAN_MODELS.has(String(request.model))) return;
+  const task = request.task ?? 'generate';
+  if (typeof task !== 'string' || !HAPPYWAN_TASKS.has(task)) throw new Error('HappyWan task must be generate, edit or extend');
+  if (task !== 'generate' && typeof request.source_video_attachment_id !== 'string') throw new Error(`HappyWan ${task} needs one source video`);
+  if (task !== 'generate' && (request.first_frame_attachment_id !== undefined || request.last_frame_attachment_id !== undefined)) {
+    throw new Error(`HappyWan ${task} takes no frames`);
+  }
+}
+
+/** Fields OpenRouter refuses for some video models are dropped from the request sent to it. */
+export function openRouterVideoPayload(payload: Record<string, unknown>, catalog: Record<string, unknown>[]): Record<string, unknown> {
+  // OpenRouter does not advertise a generate_audio switch for H3 Max. Its
+  // native soundtrack is qualified separately and checked on the result.
+  if (payload.model === 'minimax/hailuo-3-max') delete payload.generate_audio;
+  // FLUX Video Edit refuses the soundtrack switch (it keeps the clip's sound).
+  if (payload.model === 'black-forest-labs/flux-video-edit') delete payload.generate_audio;
+  // It also follows the source clip's length: a duration is not a FLUX edit field.
+  if (payload.model === 'black-forest-labs/flux-video-edit') delete payload.duration;
+  // "source" means keep the clip's own resolution; it is never a provider value.
+  if (payload.resolution === 'source') delete payload.resolution;
+  // HappyWan edit follows the source length and refuses a duration; the approved seconds still bound the price.
+  // A plain generation sends no task.
+  if (HAPPYWAN_MODELS.has(String(payload.model))) {
+    if (payload.task === 'edit') delete payload.duration;
+    if (payload.task === 'generate') delete payload.task;
+  }
+  // A Remix keeps the clip's own sound, so it asks for no soundtrack; models without the switch are not sent it.
+  if (payload.generate_audio === false && catalog.find(model => model.id === payload.model)?.generate_audio !== true) delete payload.generate_audio;
+  return payload;
+}
+
+const REFERENCE_LIMITS: Readonly<Record<string, { image: number; video: number; audio: number }>> = {
+  'alibaba/happywan': { image: 50, video: 10, audio: 10 },
+  'alibaba/happywan-prime': { image: 50, video: 10, audio: 10 },
+};
 
 export class MediaRouteCompatibilityError extends Error {
   constructor(readonly code: string, message: string) {
@@ -188,7 +244,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         return;
       }
       if (error instanceof MediaProviderRejection && job.providerState === 'dispatching') {
-        this.logger.warn(`media_provider_rejected jobId=${job.jobId} provider=${job.provider} status=${error.status} code=${error.providerCode ?? 'none'}`);
+        this.logger.warn(`media_provider_rejected jobId=${job.jobId} provider=${job.provider} status=${error.status} code=${error.providerCode ?? 'none'} message=${JSON.stringify(error.providerMessage ?? '')}`);
         job = await this.jobs.terminal(job, 'failed', {
           status: error.status, rejected: true,
           ...(error.providerCode ? { provider_code: error.providerCode } : {}),
@@ -250,6 +306,8 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       return this.dispatchMonidVideo(job, request);
     }
     if (job.provider === 'runware') {
+      if (request.kind === 'video' && isRunwareBackgroundVideoModel(request.model)) return this.dispatchRunwareBackground(job, request);
+      if (request.kind === 'video' && isRunwareUpscaleVideoModel(request.model)) return this.dispatchRunwareUpscale(job, request);
       if (request.kind !== 'video' || !isRunwareLipsyncModel(request.model)) throw new MediaRouteCompatibilityError('VIDEO_ROUTE_UNAVAILABLE', 'Selected Runware media route is not supported');
       return this.dispatchRunwareLipsync(job, request);
     }
@@ -288,12 +346,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
             : request;
       job = await this.jobs.transition(job, 'dispatching');
       if (providerRequest.kind === 'video') {
-        const payload = this.withoutInternal(providerRequest);
-        // OpenRouter does not advertise a generate_audio switch for H3 Max. Its
-        // native soundtrack is qualified separately and checked on the result.
-        if (providerRequest.model === 'minimax/hailuo-3-max') delete payload.generate_audio;
-        // A Remix keeps the clip's own sound, so it asks for no soundtrack; models without the switch are not sent it.
-        if (payload.generate_audio === false && videoCatalog.find(model => model.id === providerRequest.model)?.generate_audio !== true) delete payload.generate_audio;
+        const payload = openRouterVideoPayload(this.withoutInternal(providerRequest), videoCatalog);
         const receipt = await client.submitVideo(payload);
         const id = String(receipt.id);
         job = await this.jobs.transition(job, receipt.status === 'completed' ? 'running' : 'running', id);
@@ -464,6 +517,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     try { selected = monidVideoRoute(String(request.model), String(request.resolution ?? '')); }
     catch { throw new MediaRouteCompatibilityError('VIDEO_ROUTE_UNAVAILABLE', 'Selected video route is currently unavailable'); }
     const { route, resolution } = selected;
+    if (route.mode === 'edit') return this.dispatchMonidEditVideo(job, request, route, resolution);
     if (route.mode !== 'talking') return this.dispatchMonidFrameVideo(job, request, route, resolution);
     if (request.video_workflow !== undefined || request.first_frame_attachment_id !== undefined || request.last_frame_attachment_id !== undefined
       || request.source_video_attachment_id !== undefined || request.reference_attachment_ids !== undefined || request.keyframe_attachment_ids !== undefined) {
@@ -505,6 +559,62 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         prompt_extend: false,
       };
     } finally { await rm(directory, { recursive: true, force: true }); }
+    job = await this.jobs.transition(job, 'dispatching');
+    const receipt = await client.submitVideo(route, body);
+    return this.jobs.transition(job, 'running', String(receipt.runId));
+  }
+
+  /**
+   * Wan 2.7 video edit on Monid, on the developer's own Monid connection: one source clip (2-10 s) plus an instruction,
+   * with up to four reference pictures. The output is cut to the requested seconds, which must fit the approved allowance.
+   * `audio_setting: origin` keeps the clip's own sound; anything else lets the model decide.
+   */
+  private async dispatchMonidEditVideo(job: MediaJob, request: Record<string, unknown>, route: MonidVideoRoute,
+    resolution: { monid: string; maxMicrosPerSecond: number }): Promise<MediaJob> {
+    if (request.video_workflow !== undefined || request.first_frame_attachment_id !== undefined || request.last_frame_attachment_id !== undefined
+      || request.source_image_attachment_id !== undefined || request.source_audio_attachment_id !== undefined || request.keyframe_attachment_ids !== undefined) {
+      throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'This video edit takes one clip and up to four reference pictures');
+    }
+    if (typeof request.source_video_attachment_id !== 'string') throw new MediaRouteCompatibilityError('VIDEO_SOURCE_REQUIRED', 'A video edit needs one source clip');
+    const references = request.reference_attachment_ids === undefined ? [] : request.reference_attachment_ids;
+    if (!Array.isArray(references) || references.length > MONID_EDIT_MAX_REFERENCES) {
+      throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', `A video edit takes at most ${MONID_EDIT_MAX_REFERENCES} reference pictures`);
+    }
+    const referenceIds = references.map(item => typeof item === 'string' ? item : (item as { attachment_id?: unknown; kind?: unknown } | null)?.kind === undefined
+      || (item as { kind?: unknown }).kind === 'image' ? (item as { attachment_id?: unknown } | null)?.attachment_id : undefined);
+    if (referenceIds.some(id => typeof id !== 'string')) {
+      throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'Video edit references must be pictures');
+    }
+    const prompt = typeof request.prompt === 'string' ? request.prompt.trim() : '';
+    if (!prompt || prompt.length > 5000) throw new MediaRouteCompatibilityError('VIDEO_PROMPT_INVALID', 'The edit instruction must be 1-5000 characters');
+    const seconds = Number(request.duration);
+    if (!Number.isSafeInteger(seconds) || seconds < route.minSeconds || seconds > route.maxSeconds) {
+      throw new MediaRouteCompatibilityError('VIDEO_DURATION_UNSUPPORTED', `This video edit makes ${route.minSeconds}-${route.maxSeconds} second clips`);
+    }
+    const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units);
+    if (job.toolJobId && (!Number.isFinite(units) || seconds > units)) {
+      throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'The video is longer than the approved seconds');
+    }
+    const ratio = request.aspect_ratio;
+    if (ratio !== undefined && !['16:9', '9:16', '1:1', '4:3', '3:4'].includes(String(ratio))) {
+      throw new MediaRouteCompatibilityError('VIDEO_ASPECT_RATIO_UNSUPPORTED', 'This video edit makes 16:9, 9:16, 1:1, 4:3 or 3:4 videos');
+    }
+    const client = new MonidVideoClient(this.key(await this.jobCredentials(job, 'monid')));
+    const listed = monidListedMicrosPerSecond(await client.inspect(route), resolution.monid);
+    if (listed === null || listed > resolution.maxMicrosPerSecond) {
+      throw new MediaRouteCompatibilityError('VIDEO_PRICE_CHANGED', 'Selected video route pricing changed; submission is paused');
+    }
+    const source = await this.sources.resolve(job.ownerId, request.source_video_attachment_id, 'video');
+    const pictures = [];
+    for (const id of referenceIds) pictures.push(await this.sources.resolve(job.ownerId, String(id), 'image'));
+    const body: Record<string, unknown> = {
+      prompt,
+      media: [{ type: 'video', url: source.url }, ...pictures.map(picture => ({ type: 'reference_image', url: picture.url }))],
+      resolution: resolution.monid,
+      duration: seconds,
+      audio_setting: request.audio_setting === 'origin' ? 'origin' : 'auto',
+      ...(ratio !== undefined ? { ratio: String(ratio) } : {}),
+    };
     job = await this.jobs.transition(job, 'dispatching');
     const receipt = await client.submitVideo(route, body);
     return this.jobs.transition(job, 'running', String(receipt.runId));
@@ -775,6 +885,82 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     return this.jobs.transition(job, 'running', taskUUID);
   }
 
+  /**
+   * Background removal of one clip on Runware (Bria Video Background Removal), on the developer's own key. The clip goes
+   * as a short-lived link; the result is a WebM with an alpha channel. Runware bills the seconds of the clip.
+   */
+  private async dispatchRunwareBackground(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
+    const route = runwareBackgroundVideoRoute(request.model);
+    if (typeof request.source_video_attachment_id !== 'string') throw new MediaRouteCompatibilityError('BACKGROUND_VIDEO_REQUIRED', 'Background removal needs a video');
+    if (request.source_audio_attachment_id !== undefined || request.video_workflow !== undefined || request.first_frame_attachment_id !== undefined
+      || request.last_frame_attachment_id !== undefined || request.source_image_attachment_id !== undefined
+      || request.reference_attachment_ids !== undefined || request.keyframe_attachment_ids !== undefined) {
+      throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'Background removal takes one video');
+    }
+    const client = new RunwareClient(this.key(await this.jobCredentials(job, 'runware')));
+    const video = await this.sources.resolve(job.ownerId, request.source_video_attachment_id, 'video');
+    if (Number(video.size) > 100 * 1024 * 1024) throw new MediaRouteCompatibilityError('VIDEO_TOO_LARGE', 'The video is larger than 100 MB');
+    const directory = await mkdtemp(join(tmpdir(), 'jovita-background-'));
+    const taskUUID = RunwareClient.newTaskId();
+    let task: Record<string, unknown>;
+    try {
+      const videoPath = join(directory, 'background-video');
+      await this.sources.downloadTo(video, videoPath);
+      const probe = await this.processing.probe(videoPath, 'video');
+      const seconds = Math.ceil(probe.durationMs / 1000);
+      if (!Number.isFinite(seconds) || seconds < 1) throw new MediaRouteCompatibilityError('BACKGROUND_VIDEO_INVALID', 'The video length is unknown');
+      if (seconds > route.maxSeconds) throw new MediaRouteCompatibilityError('VIDEO_TOO_LONG', `Background removal takes up to ${route.maxSeconds} seconds of video`);
+      const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units);
+      if (job.toolJobId && (!Number.isFinite(units) || seconds > units)) {
+        throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'The video is longer than the approved seconds');
+      }
+      task = runwareBackgroundVideoTask(route, { taskUUID, videoUrl: video.url });
+    } finally { await rm(directory, { recursive: true, force: true }); }
+    job = await this.jobs.transition(job, 'dispatching');
+    await client.submit(task);
+    return this.jobs.transition(job, 'running', taskUUID);
+  }
+
+  /**
+   * Upscaling one clip on Runware (Topaz Starlight or Proteus, Pruna P-Video Upscale), on the developer's own key
+   * (Upscale, 9 Dec 2026). The clip goes as a short-lived link; the result keeps its length and frame rate, and its
+   * short side becomes 1080 or 2160. Runware bills the seconds of the result.
+   */
+  private async dispatchRunwareUpscale(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
+    const route = runwareUpscaleVideoRoute(request.model);
+    const target = String(request.resolution ?? '');
+    if (!route.maxSeconds[target]) throw new MediaRouteCompatibilityError('UPSCALE_TARGET_INVALID', 'Choose 1080p or 4K');
+    if (typeof request.source_video_attachment_id !== 'string') throw new MediaRouteCompatibilityError('UPSCALE_VIDEO_REQUIRED', 'Upscale needs a video');
+    if (request.source_audio_attachment_id !== undefined || request.video_workflow !== undefined || request.first_frame_attachment_id !== undefined
+      || request.last_frame_attachment_id !== undefined || request.source_image_attachment_id !== undefined
+      || request.reference_attachment_ids !== undefined || request.keyframe_attachment_ids !== undefined) {
+      throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'Upscale takes one video');
+    }
+    const client = new RunwareClient(this.key(await this.jobCredentials(job, 'runware')));
+    const video = await this.sources.resolve(job.ownerId, request.source_video_attachment_id, 'video');
+    if (Number(video.size) > 250 * 1024 * 1024) throw new MediaRouteCompatibilityError('VIDEO_TOO_LARGE', 'The video is larger than 250 MB');
+    const directory = await mkdtemp(join(tmpdir(), 'jovita-upscale-'));
+    const taskUUID = RunwareClient.newTaskId();
+    let task: Record<string, unknown>;
+    try {
+      const videoPath = join(directory, 'upscale-video');
+      await this.sources.downloadTo(video, videoPath);
+      const probe = await this.processing.probe(videoPath, 'video');
+      const seconds = Math.ceil(probe.durationMs / 1000);
+      if (!Number.isFinite(seconds) || seconds < 1) throw new MediaRouteCompatibilityError('UPSCALE_VIDEO_INVALID', 'The video length is unknown');
+      if (seconds > route.maxSeconds[target]!) throw new MediaRouteCompatibilityError('VIDEO_TOO_LONG', `Upscale takes up to ${route.maxSeconds[target]} seconds of video at this size`);
+      const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units);
+      if (job.toolJobId && (!Number.isFinite(units) || seconds > units)) {
+        throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'The video is longer than the approved seconds');
+      }
+      try { task = runwareUpscaleVideoTask(route, { taskUUID, videoUrl: video.url, target, width: Number(probe.width), height: Number(probe.height) }); }
+      catch (error) { throw new MediaRouteCompatibilityError('UPSCALE_SIZE_INVALID', error instanceof Error ? error.message : 'This clip cannot be upscaled to that size'); }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+    job = await this.jobs.transition(job, 'dispatching');
+    await client.submit(task);
+    return this.jobs.transition(job, 'running', taskUUID);
+  }
+
   private async pollRunwareLipsync(job: MediaJob): Promise<MediaJob> {
     const client = new RunwareClient(this.key(await this.jobCredentials(job, 'runware')));
     const begun = await this.jobs.beginPoll(job); job = begun.job;
@@ -798,9 +984,13 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       micros = runwareCostMicros((await client.status(job.providerRequestId)).item);
     }
     if (micros === null) throw new Error('Completed lip-sync cost is not available yet');
-    const route = runwareLipsyncRoute(job.model);
-    const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units ?? route.maxSeconds);
-    if (micros > route.maxMicrosPerSecond * Math.max(1, units)) {
+    const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units);
+    const upscale = isRunwareUpscaleVideoModel(job.model);
+    const route = upscale ? undefined : isRunwareBackgroundVideoModel(job.model) ? runwareBackgroundVideoRoute(job.model) : runwareLipsyncRoute(job.model);
+    const cap = upscale
+      ? runwareUpscaleCapMicros(job.model, String((await this.jobs.readWork(job)).request.resolution ?? ''), Number.isFinite(units) ? units : 60)
+      : route!.maxMicrosPerSecond * Math.max(1, Number.isFinite(units) ? units : route!.maxSeconds);
+    if (micros > cap) {
       this.logger.warn(`media_cost_over_cap jobId=${job.jobId} provider=runware costMicros=${micros}`);
     }
     return this.jobs.measure(job, micros, 'runware_usage');
@@ -813,6 +1003,31 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     if (state !== 'completed') throw new Error('Runware lip-sync is not ready');
     const directory = await mkdtemp(join(tmpdir(), 'jovita-lipsync-out-'));
     try {
+      if (isRunwareUpscaleVideoModel(job.model)) {
+        // Some upscalers return the picture only: the clip's own sound is put back, unchanged.
+        const staged = await stageProviderMedia(await client.videoContent(item), join(directory, 'upscaled.mp4'), 'video');
+        let original: { path: string; size: number; sha256: string } = staged;
+        const result = await this.processing.probe(staged.path, 'video');
+        if (!result.hasAudio && typeof request.source_video_attachment_id === 'string') {
+          const source = await this.sources.resolve(job.ownerId, request.source_video_attachment_id, 'video');
+          const sourcePath = join(directory, 'upscale-source');
+          await this.sources.downloadTo(source, sourcePath);
+          if ((await this.processing.probe(sourcePath, 'video')).hasAudio) {
+            // A failed put-back keeps the silent picture rather than failing a paid result.
+            original = await this.processing.preserveSourceAudio(staged.path, sourcePath, directory).catch(() => staged);
+          }
+        }
+        const prepared = await this.processing.prepare({ path: original.path, kind: 'video', directory });
+        const asset = await this.persistPrepared(job, { path: original.path, size: original.size, sha256: original.sha256, fileName: 'upscaled.mp4', mimeType: 'video/mp4', kind: 'video' }, prepared);
+        return this.jobs.assetsReady(job, [String(asset.attachmentId)]);
+      }
+      if (isRunwareBackgroundVideoModel(job.model)) {
+        // The original WebM keeps its alpha channel; the stored playback copy is an ordinary MP4 for previews.
+        const staged = await stageProviderMedia(await client.videoContent(item), join(directory, 'cutout.webm'), 'video');
+        const prepared = await this.processing.prepare({ path: staged.path, kind: 'video', directory });
+        const asset = await this.persistPrepared(job, { ...staged, fileName: 'cutout.webm', mimeType: 'video/webm', kind: 'video' }, prepared);
+        return this.jobs.assetsReady(job, [String(asset.attachmentId)]);
+      }
       const staged = await stageProviderMedia(await client.videoContent(item), join(directory, 'video.mp4'), 'video');
       const prepared = await this.processing.prepare({ path: staged.path, kind: 'video', directory });
       if (!prepared.metadata.hasAudio) throw new MediaOutputValidationError('LIPSYNC_AUDIO_MISSING', 'The lip-synced video came back without the voice track');
@@ -1013,7 +1228,8 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         const sourcePath = join(directory, 'lip-sync-source-audio');
         await this.sources.downloadTo(source, sourcePath);
         expectedDuration = (await this.processing.probe(sourcePath, 'audio')).durationMs / 1000;
-      } else if (request.duration !== undefined) {
+      } else if (request.duration !== undefined && !happyWanSourceTask(request)) {
+        // A HappyWan edit follows its clip, and an extend may return the clip with the new part; the tool trims it.
         expectedDuration = Number(request.duration);
       }
       let output = request.model === 'minimax/hailuo-3-max' && request.generate_audio === false
@@ -1744,22 +1960,41 @@ export class MediaJobWorker implements OnApplicationBootstrap {
           }
         } finally { await rm(directory, { recursive: true, force: true }); }
       }
+      // A HappyWan edit follows the clip's length and sends no duration: a clip longer than the approved seconds would cost more.
+      if (kind === 'video' && !workflow && job.toolJobId && happyWanSourceTask(request) === 'edit') {
+        const units = Number((job.pricingSnapshot?.allowance as { units?: unknown } | undefined)?.units);
+        const directory = await mkdtemp(join(tmpdir(), 'jovita-edit-source-'));
+        try {
+          const path = join(directory, 'source');
+          await this.sources.downloadTo(source, path);
+          const probe = await this.processing.probe(path, 'video');
+          if (!Number.isFinite(units) || probe.durationMs > (units + 0.5) * 1000) {
+            throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'The clip is longer than the approved seconds');
+          }
+        } finally { await rm(directory, { recursive: true, force: true }); }
+      }
       references.push({ type, [property]: { url: source.url } });
     }
     const guideIds = request.reference_attachment_ids;
     if (guideIds !== undefined) {
-      if (!Array.isArray(guideIds) || guideIds.length < 1 || guideIds.length > (workflow ? Math.min(8, workflow.maxReferences) : 4) || frames.length) {
+      // Create Video's HappyWan takes many more guides, sound included (REFERENCE_LIMITS); other routes keep 4 pictures or clips.
+      const limits = workflow ? undefined : REFERENCE_LIMITS[String(request.model)];
+      const most = workflow ? Math.min(8, workflow.maxReferences) : limits ? limits.image + limits.video + limits.audio : 4;
+      if (!Array.isArray(guideIds) || guideIds.length < 1 || guideIds.length > most || frames.length) {
         throw new Error('Invalid video guide references');
       }
+      const counts: Record<string, number> = {};
       for (const entry of guideIds) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('Invalid video guide reference');
         const row = entry as Record<string, unknown>;
-        if (row.kind !== 'image' && row.kind !== 'video') throw new Error('Invalid video guide kind');
+        if (row.kind !== 'image' && row.kind !== 'video' && !(row.kind === 'audio' && limits)) throw new Error('Invalid video guide kind');
         if (typeof row.attachment_id !== 'string') throw new Error('Invalid video guide attachment');
-        const kind = row.kind;
+        const kind = row.kind as 'image' | 'video' | 'audio';
+        counts[kind] = (counts[kind] ?? 0) + 1;
+        if (limits && counts[kind]! > limits[kind]) throw new Error(`At most ${limits[kind]} ${kind} references`);
         const source = await this.sources.resolve(job.ownerId, row.attachment_id, kind);
         await this.validateProviderSource(source, kind, String(request.model));
-        const property = kind === 'image' ? 'image_url' : 'video_url';
+        const property = kind === 'image' ? 'image_url' : kind === 'video' ? 'video_url' : 'audio_url';
         references.push({ type: property, [property]: { url: source.url } });
       }
     }
@@ -1950,6 +2185,19 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       'heygen/heygen-avatar-6-turbo:1080p': { sku: 'duration_seconds_1080p', maximum: 0.05 },
       'bytedance/seedance-2.0-fast:720p': { sku: 'video_tokens', maximum: 0.0000056 },
       'kwaivgi/kling-v3.0-std:720p': { sku: 'duration_seconds_with_audio', maximum: 0.126 },
+      // Create Video qualities and lengths (9 Dec 2026). Prices are set from these, about 2.4x.
+      'google/veo-3.1-lite:1080p': { sku: 'duration_seconds_with_audio', maximum: 0.08 },
+      'bytedance/seedance-2.0-fast:480p': { sku: 'video_tokens', maximum: 0.0000056 },
+      'bytedance/seedance-2.5:1080p': { sku: 'video_tokens_1080p', maximum: 0.0000117 },
+      'alibaba/wan-3.0:480p': { sku: 'duration_seconds_480p', maximum: 0.05 },
+      'alibaba/wan-3.0:720p': { sku: 'duration_seconds_720p', maximum: 0.1 },
+      'alibaba/wan-3.0:1080p': { sku: 'duration_seconds_1080p', maximum: 0.2 },
+      'alibaba/happywan:480p': { sku: 'duration_seconds_480p', maximum: 0.05 },
+      'alibaba/happywan:720p': { sku: 'duration_seconds_720p', maximum: 0.1 },
+      'alibaba/happywan:1080p': { sku: 'duration_seconds_1080p', maximum: 0.2 },
+      'alibaba/happywan-prime:480p': { sku: 'duration_seconds_480p', maximum: 0.068 },
+      'alibaba/happywan-prime:720p': { sku: 'duration_seconds_720p', maximum: 0.14 },
+      'alibaba/happywan-prime:1080p': { sku: 'duration_seconds_1080p', maximum: 0.28 },
       // Talking Avatars runs on Monid (Wan 2.7); its price guard is in dispatchMonidVideo.
     };
     const priceLimit = priceLimits[`${model}:${resolution}`];
@@ -1960,11 +2208,30 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         throw new MediaRouteCompatibilityError('VIDEO_PRICE_CHANGED', 'Selected video route pricing changed; submission is paused');
       }
     }
+    const happyTask = happyWanSourceTask(request);
+    try { assertHappyWanTask(request); }
+    catch (error) { throw new MediaRouteCompatibilityError('VIDEO_TASK_UNSUPPORTED', error instanceof Error ? error.message : 'Unsupported video task'); }
+    if (happyTask && (!Array.isArray(endpoint.supported_tasks) || !endpoint.supported_tasks.includes(happyTask))) {
+      throw new MediaRouteCompatibilityError('VIDEO_TASK_UNSUPPORTED', `Selected video route no longer supports ${happyTask}`);
+    }
+    // An input clip (edit, extend, reference clips) is billed by its seconds too: pause if that price rose.
+    const inputVideoLimit = HAPPYWAN_INPUT_VIDEO_LIMITS[`${model}:${resolution}`];
+    const hasInputVideo = typeof request.source_video_attachment_id === 'string' || (Array.isArray(request.reference_attachment_ids)
+      && request.reference_attachment_ids.some(row => (row as Record<string, unknown> | null)?.kind === 'video'));
+    if (inputVideoLimit !== undefined && hasInputVideo) {
+      const price = Number((endpoint.pricing_skus as Record<string, unknown> | undefined)?.[`input_video_seconds_${resolution}`]);
+      if (!Number.isFinite(price) || price < 0 || price > inputVideoLimit) {
+        throw new MediaRouteCompatibilityError('VIDEO_PRICE_CHANGED', 'Selected video route pricing changed; submission is paused');
+      }
+    }
     for (const [field, value] of [
-      ['supported_durations', TALKING_VIDEO_MODELS.has(model) ? undefined : request.duration],
+      ['supported_durations', TALKING_VIDEO_MODELS.has(model) || happyTask === 'edit' ? undefined : request.duration],
       ['supported_resolutions', request.resolution],
       ['supported_aspect_ratios', request.aspect_ratio],
     ] as const) {
+      // A source-video edit route (e.g. FLUX video edit) may publish no durations, resolutions or
+      // aspect ratios: the source clip sets them, so an unpublished list is not a refusal.
+      if (endpoint[field] == null && typeof request.source_video_attachment_id === 'string') continue;
       if (value !== undefined && (!Array.isArray(endpoint[field]) || !endpoint[field].includes(value))) {
         const code = field === 'supported_durations' ? 'VIDEO_DURATION_UNSUPPORTED'
           : field === 'supported_resolutions' ? 'VIDEO_RESOLUTION_UNSUPPORTED'
@@ -1988,7 +2255,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       throw new MediaRouteCompatibilityError('VIDEO_LAST_FRAME_UNSUPPORTED', 'Selected video route no longer supports a last frame');
     }
     if (Array.isArray(request.reference_attachment_ids) && request.reference_attachment_ids.length) {
-      if (!['bytedance/seedance-2.0', 'bytedance/seedance-2.5'].includes(model)) {
+      if (!['bytedance/seedance-2.0', 'bytedance/seedance-2.5'].includes(model) && !REFERENCE_LIMITS[model]) {
         throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'Selected video route cannot honor guide references');
       }
       const modalities = endpoint.input_modalities;

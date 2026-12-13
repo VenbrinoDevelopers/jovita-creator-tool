@@ -80,6 +80,18 @@ describe('clips of any length and shape',()=>{
   expect(()=>assertLiveVideoWorkflow({...base(),aspect_ratio:'9:16'},endpoint)).not.toThrow();
   expect(()=>assertLiveVideoWorkflow({...base(),aspect_ratio:'9:21'},endpoint)).toThrow('shape');
  });
+ it('lets only an approved Happy Wan edit or relight ask the provider to edit the clip',()=>{
+  const edit=(mode:string,changes:Record<string,unknown>={})=>{const request:any=base();request.model='alibaba/happywan';request.resolution='480p';request.operation=mode;request.task='edit';
+   Object.assign(request.video_workflow,{mode,model:'alibaba/happywan',resolution:'480p',providerSkus:{duration_seconds_480p:0.05,input_video_seconds_480p:0.05}});
+   if(mode==='relight')delete request.reference_attachment_ids;Object.assign(request,changes);return request;};
+  expect(approvedVideoWorkflow(edit('object-swap'))?.mode).toBe('object-swap');
+  expect(approvedVideoWorkflow(edit('relight'))?.mode).toBe('relight');
+  expect(()=>approvedVideoWorkflow(edit('motion-transfer'))).toThrow('approved edit');
+  expect(()=>approvedVideoWorkflow(edit('object-swap',{task:'extend'}))).toThrow('approved edit');
+  const follow=edit('object-swap');follow.video_workflow.durationMapping='follow';expect(()=>approvedVideoWorkflow(follow)).toThrow('approved edit');
+  const other:any=base();other.task='edit';expect(()=>approvedVideoWorkflow(other)).toThrow('approved edit');
+  expect(approvedVideoWorkflow(base())?.mode).toBe('motion-transfer');
+ });
  it('keeps a relight free of pictures and approved only',()=>{
   const request:any=base();request.operation='relight';request.video_workflow.mode='relight';
   expect(()=>approvedVideoWorkflow(request)).toThrow('reference count');

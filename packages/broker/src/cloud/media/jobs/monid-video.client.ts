@@ -10,8 +10,11 @@ import { MEDIA_PROVIDER_REQUEST_TIMEOUT_MS } from './media-job-timing.js';
 export interface MonidVideoRoute {
   provider: string;
   endpoint: string;
-  /** `talking`: a photo plus a driving voice (Wan 2.7). `frame`: a start picture and a prompt (Kling). */
-  mode: 'talking' | 'frame' | 'text';
+  /**
+   * `talking`: a photo plus a driving voice (Wan 2.7). `frame`: a start picture and a prompt (Kling).
+   * `text`: words only. `edit`: one source clip plus an instruction, with up to four reference pictures (Wan 2.7 video edit).
+   */
+  mode: 'talking' | 'frame' | 'text' | 'edit';
   /**
    * How a frame route asks for sound: `field` sends `audio: native|off`; `always` has no switch (sound is always on).
    */
@@ -76,7 +79,21 @@ export const MONID_VIDEO_ROUTES: Readonly<Record<string, MonidVideoRoute>> = {
     minSeconds: 3,
     maxSeconds: 20,
   },
+  // Alibaba Wan 2.7 video edit: restyle a 2-10 s clip or replace subjects, clothing or objects by instruction, with up to
+  // four reference pictures. Billed per output second: $0.10 at 720P, $0.15 at 1080P (Monid listing, 9 Dec 2026).
+  'alibaba/wan2.7-videoedit': {
+    provider: 'alibaba',
+    endpoint: '/v1/video/wan2.7-videoedit',
+    mode: 'edit',
+    resultHosts: /(^|\.)aliyuncs\.com$/i,
+    resolutions: { '720p': { monid: '720P', maxMicrosPerSecond: 100_000 }, '1080p': { monid: '1080P', maxMicrosPerSecond: 150_000 } },
+    minSeconds: 2,
+    maxSeconds: 10,
+  },
 };
+
+/** Reference pictures a Wan 2.7 video edit takes besides its one source clip. */
+export const MONID_EDIT_MAX_REFERENCES = 4;
 
 export function isMonidVideoModel(model: unknown): boolean {
   return typeof model === 'string' && Object.hasOwn(MONID_VIDEO_ROUTES, model);

@@ -21,6 +21,8 @@ export interface ApprovedVideoWorkflow {
   maxBytes: number;
   providerSkus: Record<string, number>;
 }
+/** Models whose clip edit an approved workflow may ask for with `task: "edit"`. */
+const WORKFLOW_EDIT_MODELS = new Set(['alibaba/happywan', 'alibaba/happywan-prime']);
 export function approvedVideoWorkflow(request: Record<string, unknown>): ApprovedVideoWorkflow | undefined {
   if (request.video_workflow === undefined) {
     if (JOBS.includes(String(request.operation))) throw new Error('Remix requires an approved workflow');
@@ -31,11 +33,12 @@ export function approvedVideoWorkflow(request: Record<string, unknown>): Approve
     || request.model !== w.model || request.resolution !== w.resolution || request.source_video_attachment_id !== w.source?.attachmentId
     || !['explicit','follow','source'].includes(w.durationMapping) || (w.aspectMapping !== undefined && !['nearest','follow'].includes(w.aspectMapping)) || !['input-references','keyframes','none'].includes(w.referenceMapping)
     || !['local-source','provider-source','unsupported'].includes(w.audio) || typeof w.preserveAudio !== 'boolean') throw new Error('Invalid approved Remix workflow');
+  // 45 s is the longest any route takes (HappyWan, 9 Dec 2026); the approved route's own maxSeconds still binds.
   const s = w.source;
-  if (!Number.isFinite(s.durationMs) || s.durationMs <= 0 || s.durationMs > 30100
+  if (!Number.isFinite(s.durationMs) || s.durationMs <= 0 || s.durationMs > 45100
     || !Number.isSafeInteger(s.size) || s.size <= 0 || !Number.isSafeInteger(s.width) || s.width <= 0
     || !Number.isSafeInteger(s.height) || s.height <= 0 || typeof s.hasAudio !== 'boolean'
-    || !Number.isFinite(w.minSeconds) || !Number.isFinite(w.maxSeconds) || w.maxSeconds > 30 || w.minSeconds <= 0
+    || !Number.isFinite(w.minSeconds) || !Number.isFinite(w.maxSeconds) || w.maxSeconds > 45 || w.minSeconds <= 0
     || !Number.isSafeInteger(w.seconds) || w.seconds < w.minSeconds || w.seconds > w.maxSeconds
     // Whole seconds that cover the clip, give or take the few frames encoders leave over. A model that starts at
     // five seconds may be asked for five with a four-second clip.
@@ -56,6 +59,10 @@ export function approvedVideoWorkflow(request: Record<string, unknown>): Approve
   const count = (Array.isArray(images) ? images.length : 0) + (Array.isArray(keys) ? keys.length : 0);
   if (count > w.maxReferences || count > 8 || (w.mode === 'motion-transfer' && count < 1) || ((w.mode === 'restyle' || w.mode === 'relight') && count > 0)) throw new Error('Remix reference count is unsupported');
   if (s.hasAudio && w.preserveAudio && w.audio === 'unsupported') throw new Error('Selected Remix route cannot preserve source audio');
+  // An edit route (Happy Wan, 9 Dec 2026) tells the provider to edit the clip itself. Only an approved edit or relight on a
+  // model with an edit task may carry it, with whole seconds priced; the result follows the clip.
+  if (request.task !== undefined && (request.task !== 'edit' || !WORKFLOW_EDIT_MODELS.has(String(request.model))
+    || (w.mode !== 'object-swap' && w.mode !== 'relight') || w.durationMapping !== 'explicit')) throw new Error('Remix task is not an approved edit');
   if (!w.providerSkus || typeof w.providerSkus !== 'object' || !Object.keys(w.providerSkus).length
     || Object.values(w.providerSkus).some(p => !Number.isFinite(p) || p < 0)) throw new Error('Remix billing has not been verified');
   return w;

@@ -7,6 +7,11 @@ import { elevenLabsTariffForOperation } from '../cloud/media/jobs/media-provider
 /** ElevenLabs stem separation as measured on the tools team's account: $0.167 a minute (2,784 micro-dollars a second). */
 export const TOOL_STEMS_TARIFF = { provider: 'elevenlabs', version: 'elevenlabs-stems-measured-2026-11-28', unit: 'second', usdMicrosPerUnit: 2_784 } as const;
 import { isRunwareLipsyncModel } from '../cloud/media/jobs/runware-lipsync.client.js';
+import { isRunwareBackgroundImageModel, isRunwareBackgroundVideoModel } from '../cloud/media/jobs/runware-background.client.js';
+import { ToolRunwareImageService } from './tool-runware-image.service.js';
+// Upscale (9 Dec 2026): pictures and clips on the developer's own Runware key.
+import { isRunwareUpscaleImageModel, isRunwareUpscaleVideoModel, pictureSize } from '../cloud/media/jobs/runware-upscale.client.js';
+import { ToolRunwareUpscaleService } from './tool-runware-upscale.service.js';
 import { isWiroVideoModel } from '../cloud/media/jobs/wiro-video.client.js';
 import { BadRequestException, ServiceUnavailableException, ConflictException, Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -61,7 +66,9 @@ export class ToolComputeService {
     @InjectModel(TOOL_COMPUTE_MODEL) private readonly calls: Model<ToolComputeRecord>,
     private readonly images: ToolImageProviderService,
     private readonly monid: ToolMonidService,
-    private readonly stock: ToolStockService) {}
+    private readonly stock: ToolStockService,
+    private readonly runwareImages: ToolRunwareImageService,
+    private readonly runwareUpscales: ToolRunwareUpscaleService) {}
 
   async execute(input: ToolComputeRequest): Promise<Record<string, unknown>> {
     this.validate(input);
@@ -86,16 +93,19 @@ export class ToolComputeService {
     if (input.provider === 'wiro' && !wiroVideo) throw new BadRequestException('Only reviewed video models run on Wiro');
     if (wiroVideo && !input.credentialCreatorId) throw new BadRequestException('Wiro video needs the tool developer\'s own Wiro connection');
     // Lip-sync for dubbing runs on Runware, on the developer's own Runware key; Runware runs nothing else.
-    const runwareLipsync = kind === 'video' && isRunwareLipsyncModel(model);
-    if (runwareLipsync && input.provider !== 'runware') throw new BadRequestException('This lip-sync model runs on Runware only');
-    if (input.provider === 'runware' && !runwareLipsync) throw new BadRequestException('Only reviewed lip-sync models run on Runware');
-    if (runwareLipsync && !input.credentialCreatorId) throw new BadRequestException('Lip-sync needs the tool developer\'s own Runware connection');
+    // Background removal (Background remover, 9 Dec 2026): pictures and clips on the developer's own Runware key too.
+    const runwareLipsync = kind === 'video' && (isRunwareLipsyncModel(model) || isRunwareBackgroundVideoModel(model) || isRunwareUpscaleVideoModel(model));
+    const runwareUpscale = kind === 'image' && isRunwareUpscaleImageModel(model);
+    const runwareImage = kind === 'image' && (isRunwareBackgroundImageModel(model) || runwareUpscale);
+    if ((runwareLipsync || runwareImage) && input.provider !== 'runware') throw new BadRequestException('This model runs on Runware only');
+    if (input.provider === 'runware' && !runwareLipsync && !runwareImage) throw new BadRequestException('Only reviewed lip-sync and background removal models run on Runware');
+    if ((runwareLipsync || runwareImage) && !input.credentialCreatorId) throw new BadRequestException('This model needs the tool developer\'s own Runware connection');
     // Music and stem separation reuse Music Studio's routes on the developer's own ElevenLabs or OpenRouter key.
     const music = kind === 'audio' && isToolMusicModel(model);
     if (music && input.provider !== TOOL_MUSIC_MODELS[model!]!.provider) throw new BadRequestException(`This music model runs on ${TOOL_MUSIC_MODELS[model!]!.provider} only`);
     if (input.provider === 'elevenlabs' && !music) throw new BadRequestException('Only reviewed music routes run on ElevenLabs');
     if (music && input.provider === 'elevenlabs' && !input.credentialCreatorId) throw new BadRequestException('Music needs the tool developer\'s own ElevenLabs connection');
-    if (input.provider !== 'openrouter' && !(input.provider === 'openai' && kind === 'image') && input.provider !== 'monid' && !wiroVideo && !stockData && !music && !runwareLipsync) throw new BadRequestException('Unsupported approved provider');
+    if (input.provider !== 'openrouter' && !(input.provider === 'openai' && kind === 'image') && input.provider !== 'monid' && !wiroVideo && !stockData && !music && !runwareLipsync && !runwareImage) throw new BadRequestException('Unsupported approved provider');
     if (music) {
       let compiled: ReturnType<typeof compileToolMusic>;
       try { compiled = compileToolMusic(model!, input.request); }
@@ -214,7 +224,40 @@ export class ToolComputeService {
         request.messages = [...messages.slice(0, -1), { ...last, content: [...content, ...parts] }];
         delete request.source_image_attachment_ids;
       }
-      const result = stockData
+      let runwareImageUrl: string | undefined;
+      let runwareBackground: { colour?: string; imageUrl?: string } | undefined;
+      let upscaleImage: { imageUrl: string; factor: number; width: number; height: number } | undefined;
+      if (runwareUpscale) {
+        // One owned picture (image_input) and a factor; the size is read from the stored picture when it is small enough.
+        if (typeof request.source_image_attachment_id !== 'string' || request.source_image_attachment_ids !== undefined || request.input_references !== undefined)
+          throw new BadRequestException('Upscale takes one owned picture');
+        const reference = await this.uploads.resolveProviderResource(input.ownerId, request.source_image_attachment_id, TOOL_PICTURE_LINK_SECONDS);
+        if (reference.kind !== 'image') throw new BadRequestException('Source must be an image');
+        const bytes = await this.uploads.readProviderResource(input.ownerId, request.source_image_attachment_id, 8_000_000).catch(() => undefined);
+        const size = (bytes && pictureSize(bytes)) ?? { width: Number(request.width), height: Number(request.height) };
+        upscaleImage = { imageUrl: reference.url, factor: Number(request.factor), width: size.width, height: size.height };
+      } else if (runwareImage) {
+        // One owned picture (image_input), or the picture then a new background picture (image_inputs); or a colour.
+        const ids = typeof request.source_image_attachment_id === 'string' ? [request.source_image_attachment_id] : request.source_image_attachment_ids;
+        if (!Array.isArray(ids) || ids.length < 1 || ids.length > 2 || ids.some(id => typeof id !== 'string' || !id)
+          || (request.source_image_attachment_id !== undefined && request.source_image_attachment_ids !== undefined) || request.input_references !== undefined)
+          throw new BadRequestException('Background removal takes one owned picture and at most one background picture');
+        const links: string[] = [];
+        for (const id of ids as string[]) {
+          const reference = await this.uploads.resolveProviderResource(input.ownerId, id, TOOL_PICTURE_LINK_SECONDS);
+          if (reference.kind !== 'image') throw new BadRequestException('Pictures must be images');
+          links.push(reference.url);
+        }
+        const colour = request.background_colour;
+        if (colour !== undefined && (typeof colour !== 'string' || !/^#[0-9a-f]{6}$/i.test(colour) || links.length > 1)) throw new BadRequestException('Give a #RRGGBB colour or a background picture, not both');
+        runwareImageUrl = links[0];
+        runwareBackground = links[1] ? { imageUrl: links[1] } : typeof colour === 'string' ? { colour } : undefined;
+      }
+      const result = upscaleImage
+        ? await this.runwareUpscales.upscale({ environment: input.environment, creatorId: input.credentialCreatorId!, model: model!, ...upscaleImage })
+        : runwareImage
+        ? await this.runwareImages.removeBackground({ environment: input.environment, creatorId: input.credentialCreatorId!, model: model!, imageUrl: runwareImageUrl!, ...(runwareBackground ? { background: runwareBackground } : {}) })
+        : stockData
         ? await this.stock.run({ environment: input.environment, creatorId: input.credentialCreatorId!, key: input.key, request })
         : input.provider === 'monid'
         ? await this.monid.run({ environment: input.environment, creatorId: input.credentialCreatorId!, key: input.key, request })

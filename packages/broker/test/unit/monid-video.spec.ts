@@ -202,6 +202,32 @@ describe('media worker on Monid Wan 2.7', () => {
     await expect(h.worker.dispatch(baseJob, { ...request, resolution: '1080p' })).rejects.toMatchObject({ code: 'VIDEO_ROUTE_UNAVAILABLE' });
     expect(sent(h.fetcher, '/v1/inspect')).toHaveLength(0);
   });
+  it('edits a clip with Wan 2.7 video edit: one clip, up to four pictures, cut to the approved seconds', async () => {
+    const editJob = { ...baseJob, model: 'alibaba/wan2.7-videoedit', pricingSnapshot: { ...baseJob.pricingSnapshot, allowance: { units: 5 } } };
+    const edit = { kind: 'video', model: 'alibaba/wan2.7-videoedit', resolution: '1080p', duration: 5, prompt: 'Make it claymation',
+      source_video_attachment_id: 'att_clip', reference_attachment_ids: ['att_ref1', { attachment_id: 'att_ref2', kind: 'image' }], audio_setting: 'origin' };
+    const h = harness();
+    expect((await h.worker.dispatch(editJob, edit)).providerRequestId).toBe('run_wan1');
+    const [[, init]] = sent(h.fetcher, '/v1/run') as [[string, RequestInit]];
+    expect(JSON.parse(String(init.body))).toEqual({ provider: 'alibaba', endpoint: '/v1/video/wan2.7-videoedit', input: { body: {
+      prompt: 'Make it claymation',
+      media: [{ type: 'video', url: 'https://r2.example/att_clip?sig=1' }, { type: 'reference_image', url: 'https://r2.example/att_ref1?sig=1' },
+        { type: 'reference_image', url: 'https://r2.example/att_ref2?sig=1' }],
+      resolution: '1080P', duration: 5, audio_setting: 'origin',
+    } } });
+    const refused = harness();
+    await expect(refused.worker.dispatch(editJob, { ...edit, source_video_attachment_id: undefined })).rejects.toMatchObject({ code: 'VIDEO_SOURCE_REQUIRED' });
+    await expect(refused.worker.dispatch(editJob, { ...edit, reference_attachment_ids: ['a', 'b', 'c', 'd', 'e'] })).rejects.toMatchObject({ code: 'VIDEO_REFERENCE_UNSUPPORTED' });
+    await expect(refused.worker.dispatch(editJob, { ...edit, reference_attachment_ids: [{ attachment_id: 'v', kind: 'video' }] })).rejects.toMatchObject({ code: 'VIDEO_REFERENCE_UNSUPPORTED' });
+    await expect(refused.worker.dispatch(editJob, { ...edit, duration: 11 })).rejects.toMatchObject({ code: 'VIDEO_DURATION_UNSUPPORTED' });
+    await expect(refused.worker.dispatch(editJob, { ...edit, duration: 6 })).rejects.toMatchObject({ code: 'COMPUTE_ALLOWANCE_EXCEEDED' });
+    await expect(refused.worker.dispatch(editJob, { ...edit, first_frame_attachment_id: 'att_face' })).rejects.toMatchObject({ code: 'VIDEO_REFERENCE_UNSUPPORTED' });
+    await expect(refused.worker.dispatch(editJob, { ...edit, resolution: '480p' })).rejects.toMatchObject({ code: 'VIDEO_ROUTE_UNAVAILABLE' });
+    expect(sent(refused.fetcher, '/v1/run')).toHaveLength(0);
+    const pricey = harness({ listed: 0.11 });
+    await expect(pricey.worker.dispatch(editJob, { ...edit, resolution: '720p' })).rejects.toMatchObject({ code: 'VIDEO_PRICE_CHANGED' });
+    expect(sent(pricey.fetcher, '/v1/run')).toHaveLength(0);
+  });
   it('records success with Monid\'s reported cost and without the video link', async () => {
     const h = harness();
     const job = await h.worker.poll({ ...baseJob, providerState: 'running', providerRequestId: 'run_wan1' });
