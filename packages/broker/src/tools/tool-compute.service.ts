@@ -226,7 +226,7 @@ export class ToolComputeService {
       }
       let runwareImageUrl: string | undefined;
       let runwareBackground: { colour?: string; imageUrl?: string } | undefined;
-      let upscaleImage: { imageUrl: string; factor: number; width: number; height: number } | undefined;
+      let upscaleImage: { imageUrl: string; factor: number; width: number; height: number; sourceBytes?: Buffer } | undefined;
       if (runwareUpscale) {
         // One owned picture (image_input) and a factor; the size is read from the stored picture when it is small enough.
         if (typeof request.source_image_attachment_id !== 'string' || request.source_image_attachment_ids !== undefined || request.input_references !== undefined)
@@ -235,7 +235,7 @@ export class ToolComputeService {
         if (reference.kind !== 'image') throw new BadRequestException('Source must be an image');
         const bytes = await this.uploads.readProviderResource(input.ownerId, request.source_image_attachment_id, 8_000_000).catch(() => undefined);
         const size = (bytes && pictureSize(bytes)) ?? { width: Number(request.width), height: Number(request.height) };
-        upscaleImage = { imageUrl: reference.url, factor: Number(request.factor), width: size.width, height: size.height };
+        upscaleImage = { imageUrl: reference.url, factor: Number(request.factor), width: size.width, height: size.height, ...(bytes ? { sourceBytes: Buffer.from(bytes) } : {}) };
       } else if (runwareImage) {
         // One owned picture (image_input), or the picture then a new background picture (image_inputs); or a colour.
         const ids = typeof request.source_image_attachment_id === 'string' ? [request.source_image_attachment_id] : request.source_image_attachment_ids;
