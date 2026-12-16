@@ -19,20 +19,20 @@ export interface RunwareUpscaleImageRoute {
   maxFactor: number;
   /** Largest input picture the model takes, in pixels (width x height). */
   maxInputPixels: number;
-  /** Most one picture may cost, in micro-dollars (at the largest output the tool allows: 16.8 MP). */
-  maxMicros: number;
+  /** Most one picture may cost for each 8 million pixels of output (rounded up), in micro-dollars. */
+  maxMicrosPerBlock: number;
   /** Fixed model settings, sent as `settings`. */
   settings?: Record<string, unknown>;
 }
 
 export const RUNWARE_UPSCALE_IMAGE_ROUTES: Readonly<Record<string, RunwareUpscaleImageRoute>> = {
-  // Topaz Labs Wonder 4: $0.0428 a picture up to 8 MP out, $0.0856 up to 16 MP, $0.1284 up to 24 MP.
-  'topazlabs/wonder-4': { model: 'topazlabs:wonder@4', sizing: 'factor-int', maxFactor: 6, maxInputPixels: 64_000_000, maxMicros: 130_000 },
-  // Pruna P-Image Upscale: $0.005 up to 4 MP out, $0.01 up to 8 MP, $0.02 up to 16 MP, $0.04 up to 32 MP.
-  'prunaai/p-image-upscale': { model: 'prunaai:p-image@upscale', sizing: 'factor-int', maxFactor: 16, maxInputPixels: 64_000_000, maxMicros: 45_000, settings: { enhanceDetails: true } },
+  // Topaz Labs Wonder 4: $0.0428 for each 8 MP of output ($0.0856 up to 16 MP, $0.3424 up to 64 MP).
+  'topazlabs/wonder-4': { model: 'topazlabs:wonder@4', sizing: 'factor-int', maxFactor: 6, maxInputPixels: 64_000_000, maxMicrosPerBlock: 46_000 },
+  // Pruna P-Image Upscale: $0.005 up to 4 MP out, $0.01 up to 8 MP, $0.02 up to 16 MP, $0.04 up to 32 MP, $0.06 up to 64 MP.
+  'prunaai/p-image-upscale': { model: 'prunaai:p-image@upscale', sizing: 'factor-int', maxFactor: 16, maxInputPixels: 64_000_000, maxMicrosPerBlock: 15_000, settings: { enhanceDetails: true } },
   // Clarity (runware:500@1) was tested on 9 Dec 2026 and changed faces, so it is not a route.
   // Real-ESRGAN: billed by compute time, about $0.001 a picture; 2x or 4x only.
-  'runware/real-esrgan': { model: 'runware:504@1', sizing: 'factor-2-4', maxFactor: 4, maxInputPixels: 16_000_000, maxMicros: 20_000 },
+  'runware/real-esrgan': { model: 'runware:504@1', sizing: 'factor-2-4', maxFactor: 4, maxInputPixels: 16_000_000, maxMicrosPerBlock: 20_000 },
 };
 
 /** How a video model is told the output size. */
@@ -86,8 +86,25 @@ export function runwareUpscaleCapMicros(model: string, target: string, seconds: 
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-/** The largest picture the tool returns: 16.8 MP (4096 x 4096), so one stays under the 20 MB picture limit as JPEG. */
-export const UPSCALE_MAX_OUTPUT_PIXELS = 16_777_216;
+/**
+ * The largest picture the tool returns: 64 MP (8192 x 8192). Until 15 Dec 2026 this was 16.8 MP, which refused every
+ * phone photo; the tool now prices by the size of the result. Larger results are asked for at a lower JPEG quality
+ * (see upscaleImageQuality) so one stays under the 20 MB picture limit.
+ */
+export const UPSCALE_MAX_OUTPUT_PIXELS = 67_108_864;
+
+/** JPEG quality asked of Runware: 95 up to 16.8 MP as before, lower for larger results so the file stays storable. */
+export function upscaleImageQuality(outputPixels: number): number {
+  return outputPixels <= 16_777_216 ? 95 : outputPixels <= 33_554_432 ? 90 : 85;
+}
+
+/**
+ * The most one picture may cost at its output size. Blocks are counted in millions of pixels (not 1024 x 1024), the
+ * reading that gives more blocks, so the guard never refuses a correct bill whichever way Runware counts.
+ */
+export function upscaleImageCostCap(route: RunwareUpscaleImageRoute, outputPixels: number): number {
+  return route.maxMicrosPerBlock * Math.max(1, Math.ceil(outputPixels / 8_000_000));
+}
 
 function httpsLink(link: string, what: string): void {
   let url: URL;
@@ -96,7 +113,7 @@ function httpsLink(link: string, what: string): void {
 }
 
 /**
- * The factor actually sent: the asked factor, lowered so the output stays within 16.8 MP and the model's own limits.
+ * The factor actually sent: the asked factor, lowered so the output stays within 64 MP and the model's own limits.
  * Integer-only models round down; a picture that would not grow at all is refused.
  */
 export function upscaleImageFactor(route: RunwareUpscaleImageRoute, asked: number, width: number, height: number): number {
@@ -114,14 +131,14 @@ export function upscaleImageFactor(route: RunwareUpscaleImageRoute, asked: numbe
 }
 
 /** One picture in, one larger JPEG back as a link (base64 would pass Runware's response size the broker reads). */
-export function runwareUpscaleImageTask(route: RunwareUpscaleImageRoute, input: { taskUUID: string; imageUrl: string; factor: number }): Record<string, unknown> {
+export function runwareUpscaleImageTask(route: RunwareUpscaleImageRoute, input: { taskUUID: string; imageUrl: string; factor: number; outputPixels?: number }): Record<string, unknown> {
   if (!UUID.test(input.taskUUID)) throw new Error('Invalid task id');
   httpsLink(input.imageUrl, 'picture');
   return {
     taskType: 'upscale', taskUUID: input.taskUUID, model: route.model,
     inputs: { image: input.imageUrl }, upscaleFactor: input.factor,
     ...(route.settings ? { settings: route.settings } : {}),
-    outputType: 'URL', outputFormat: 'JPG', outputQuality: 95, deliveryMethod: 'sync', includeCost: true,
+    outputType: 'URL', outputFormat: 'JPG', outputQuality: upscaleImageQuality(input.outputPixels ?? 0), deliveryMethod: 'sync', includeCost: true,
   };
 }
 

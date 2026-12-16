@@ -134,7 +134,8 @@ export class BrokerResourceHandoff {
 
   private async validateFile(path: string, spec: Extract<ResourceContract, { direction: 'output' }>) {
     if (spec.kind === 'image') {
-      const metadata = await sharp(path, { limitInputPixels: 40_000_000 }).metadata();
+      // Only the header is read here. Upscale makes pictures up to 64 MP (8192 x 8192), so the limit sits just above that.
+      const metadata = await sharp(path, { limitInputPixels: 70_000_000 }).metadata();
       const format = spec.mimeType === 'image/jpeg' ? 'jpeg' : spec.mimeType.split('/')[1];
       if (!metadata.width || !metadata.height || metadata.format !== format) throw new BadGatewayException('Provider image format is invalid');
     } else if (spec.kind === 'audio' || spec.kind === 'video') {

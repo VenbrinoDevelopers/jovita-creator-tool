@@ -2,12 +2,13 @@ import { BadGatewayException, BadRequestException, Injectable } from '@nestjs/co
 import sharp from 'sharp';
 import { MiniappProviderCredentialService } from '../credentials/admin-credential.service.js';
 import { RunwareClient, runwareCostMicros } from '../cloud/media/jobs/runware-lipsync.client.js';
-import { RUNWARE_UPSCALE_IMAGE_ROUTES, isRunwareUpscaleImageModel, newRunwareUpscaleTaskId, runwareUpscaleImageTask, upscaleImageFactor } from '../cloud/media/jobs/runware-upscale.client.js';
+import { RUNWARE_UPSCALE_IMAGE_ROUTES, isRunwareUpscaleImageModel, newRunwareUpscaleTaskId, runwareUpscaleImageTask, upscaleImageCostCap, upscaleImageFactor } from '../cloud/media/jobs/runware-upscale.client.js';
 
 /**
  * Upscaling one picture on the tool developer's own Runware key (Upscale, 9 Dec 2026). Answers in the shape of an
  * OpenRouter picture (`data[0].url`), so the stored result goes through the same picture handoff as every other
- * tool picture. The factor is lowered so the picture stays within 16.8 MP (the price the user was quoted).
+ * tool picture. The factor is lowered so the picture stays within 64 MP; the tool prices by the size of the result and refuses a
+ * larger one before this is reached.
  */
 @Injectable()
 export class ToolRunwareUpscaleService {
@@ -20,12 +21,13 @@ export class ToolRunwareUpscaleService {
     let factor: number;
     try { factor = upscaleImageFactor(route, input.factor, input.width, input.height); }
     catch (error) { throw new BadRequestException({ code: 'UPSCALE_SIZE_INVALID', message: error instanceof Error ? error.message : 'Invalid picture size' }); }
+    const outputPixels = Math.round(input.width * factor) * Math.round(input.height * factor);
     const config = await this.credentials.resolveCreator(input.environment, input.creatorId, 'runware');
     const apiKey = typeof config.apiKey === 'string' ? config.apiKey : '';
     if (!apiKey) throw new BadRequestException('The tool developer has no Runware connection');
     const taskUUID = newRunwareUpscaleTaskId();
     let task: Record<string, unknown>;
-    try { task = runwareUpscaleImageTask(route, { taskUUID, imageUrl: input.imageUrl, factor }); }
+    try { task = runwareUpscaleImageTask(route, { taskUUID, imageUrl: input.imageUrl, factor, outputPixels }); }
     catch (error) { throw new BadRequestException(error instanceof Error ? error.message : 'Invalid upscale request'); }
     const client = new RunwareClient(apiKey);
     let row = await client.runSync(task, input.signal);
@@ -39,7 +41,7 @@ export class ToolRunwareUpscaleService {
     const url = typeof row.imageURL === 'string' ? row.imageURL : '';
     if (!url) throw new BadGatewayException({ code: 'UPSCALE_EMPTY', message: 'Runware returned no picture' });
     const cost = runwareCostMicros(row) ?? 0;
-    if (cost > route.maxMicros) throw new BadGatewayException({ code: 'IMAGE_COST_OVER_CAP', message: `Runware reported $${(cost / 1e6).toFixed(4)} for one picture` });
+    if (cost > upscaleImageCostCap(route, outputPixels)) throw new BadGatewayException({ code: 'IMAGE_COST_OVER_CAP', message: `Runware reported $${(cost / 1e6).toFixed(4)} for one picture` });
     // Upscalers answer a flat JPEG. A cut-out keeps its original pixels under the see-through parts, so the old
     // background would come back: put the source's transparency back on the larger picture (14 Dec 2026).
     const transparent = input.sourceBytes ? await keepTransparency(input.sourceBytes, url, input.signal) : undefined;
