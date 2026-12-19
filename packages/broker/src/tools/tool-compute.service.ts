@@ -11,6 +11,7 @@ import { isRunwareBackgroundImageModel, isRunwareBackgroundVideoModel } from '..
 import { ToolRunwareImageService } from './tool-runware-image.service.js';
 // Upscale (9 Dec 2026): pictures and clips on the developer's own Runware key.
 import { isRunwareUpscaleImageModel, isRunwareUpscaleVideoModel, pictureSize } from '../cloud/media/jobs/runware-upscale.client.js';
+import { isRunwareVideoModel } from '../cloud/media/jobs/runware-video.client.js';
 import { ToolRunwareUpscaleService } from './tool-runware-upscale.service.js';
 import { isWiroVideoModel } from '../cloud/media/jobs/wiro-video.client.js';
 import { BadRequestException, ServiceUnavailableException, ConflictException, Injectable } from '@nestjs/common';
@@ -112,7 +113,9 @@ export class ToolComputeService {
     if (wiroVideo && !input.credentialCreatorId) throw new BadRequestException('Wiro video needs the tool developer\'s own Wiro connection');
     // Lip-sync for dubbing runs on Runware, on the developer's own Runware key; Runware runs nothing else.
     // Background removal (Background remover, 9 Dec 2026): pictures and clips on the developer's own Runware key too.
-    const runwareLipsync = kind === 'video' && (isRunwareLipsyncModel(model) || isRunwareBackgroundVideoModel(model) || isRunwareUpscaleVideoModel(model));
+    const runwareLipsync = kind === 'video' && (isRunwareLipsyncModel(model) || isRunwareBackgroundVideoModel(model) || isRunwareUpscaleVideoModel(model)
+      // Making a video on Runware (Kling 4.5 Preview, 17 Dec 2026), also on the developer's own Runware key.
+      || isRunwareVideoModel(model));
     const runwareUpscale = kind === 'image' && isRunwareUpscaleImageModel(model);
     const runwareImage = kind === 'image' && (isRunwareBackgroundImageModel(model) || runwareUpscale);
     if ((runwareLipsync || runwareImage) && input.provider !== 'runware') throw new BadRequestException('This model runs on Runware only');

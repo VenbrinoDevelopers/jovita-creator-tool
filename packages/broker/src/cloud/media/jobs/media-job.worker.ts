@@ -13,6 +13,7 @@ import { isSpeechModel, speechModelSpec, speechProviderPayload } from './speech-
 import { RunwareClient, isRunwareLipsyncModel, runwareCostMicros, runwareEvidence, runwareLipsyncRoute, runwareLipsyncTask } from './runware-lipsync.client.js';
 import { isRunwareBackgroundVideoModel, runwareBackgroundVideoRoute, runwareBackgroundVideoTask } from './runware-background.client.js';
 import { isRunwareUpscaleVideoModel, runwareUpscaleCapMicros, runwareUpscaleVideoRoute, runwareUpscaleVideoTask } from './runware-upscale.client.js';
+import { type RunwareVideoResolution, isRunwareVideoModel, runwareVideoCapMicros, runwareVideoRoute, runwareVideoTask } from './runware-video.client.js';
 import { MonidAudioClient, isMonidAudioModel, monidAudioBody, monidAudioEvidence, monidAudioRoute, monidAudioState, monidListedMicrosPerUnit, monidTextUnits } from './monid-audio.client.js';
 import { MONID_EDIT_MAX_REFERENCES, MonidVideoClient, type MonidVideoRoute, isMonidVideoModel, monidListedMicrosPerSecond, monidRunCostMicros, monidTalkingSeconds, monidVideoEvidence, monidVideoRoute, monidVideoState } from './monid-video.client.js';
 import { MiniappProviderCredentialService } from '../../saas-store/miniapp-provider-credential.service.js';
@@ -315,6 +316,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     if (job.provider === 'runware') {
       if (request.kind === 'video' && isRunwareBackgroundVideoModel(request.model)) return this.dispatchRunwareBackground(job, request);
       if (request.kind === 'video' && isRunwareUpscaleVideoModel(request.model)) return this.dispatchRunwareUpscale(job, request);
+      if (request.kind === 'video' && isRunwareVideoModel(request.model)) return this.dispatchRunwareVideo(job, request);
       if (request.kind !== 'video' || !isRunwareLipsyncModel(request.model)) throw new MediaRouteCompatibilityError('VIDEO_ROUTE_UNAVAILABLE', 'Selected Runware media route is not supported');
       return this.dispatchRunwareLipsync(job, request);
     }
@@ -968,6 +970,53 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     return this.jobs.transition(job, 'running', taskUUID);
   }
 
+  /**
+   * Making a video on Runware (Kling 4.5 Preview), on the developer's own Runware key: words alone, a start picture,
+   * or a start and end picture. Pictures go as short-lived links. Sound is always on. Runware bills the seconds made;
+   * the seconds must fit the route and the approved allowance. Polling, storing and measuring are the lip-sync ones.
+   */
+  private async dispatchRunwareVideo(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
+    const route = runwareVideoRoute(request.model);
+    if (request.video_workflow !== undefined || request.source_video_attachment_id !== undefined || request.source_audio_attachment_id !== undefined
+      || request.reference_attachment_ids !== undefined || request.keyframe_attachment_ids !== undefined) {
+      throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'This video route takes words, a start picture, or a start and end picture');
+    }
+    const firstId = request.first_frame_attachment_id ?? request.source_image_attachment_id;
+    const lastId = request.last_frame_attachment_id;
+    if (firstId !== undefined && typeof firstId !== 'string' || lastId !== undefined && typeof lastId !== 'string') {
+      throw new MediaRouteCompatibilityError('VIDEO_REFERENCE_UNSUPPORTED', 'Frame pictures must be saved pictures');
+    }
+    if (lastId !== undefined && firstId === undefined) throw new MediaRouteCompatibilityError('VIDEO_FRAME_REQUIRED', 'An end picture needs a start picture');
+    const resolution = String(request.resolution ?? '');
+    if (!Object.hasOwn(route.sizes, resolution)) throw new MediaRouteCompatibilityError('VIDEO_RESOLUTION_UNSUPPORTED', 'This video route makes 480p or 1080p videos');
+    const ratio = typeof request.aspect_ratio === 'string' ? request.aspect_ratio : '16:9';
+    if (firstId === undefined && !Object.hasOwn(route.sizes[resolution as RunwareVideoResolution], ratio)) {
+      throw new MediaRouteCompatibilityError('VIDEO_ASPECT_RATIO_UNSUPPORTED', 'This video route makes 21:9, 16:9, 4:3, 1:1, 3:4 or 9:16 videos');
+    }
+    const prompt = typeof request.prompt === 'string' ? request.prompt.trim() : '';
+    if (prompt.length > 5000 || (!prompt && firstId === undefined)) throw new MediaRouteCompatibilityError('VIDEO_PROMPT_INVALID', 'The video description must be 1-5000 characters');
+    const seconds = Number(request.duration);
+    if (!Number.isSafeInteger(seconds) || seconds < route.minSeconds || seconds > route.maxSeconds) {
+      throw new MediaRouteCompatibilityError('VIDEO_DURATION_UNSUPPORTED', `This video route makes ${route.minSeconds}-${route.maxSeconds} second clips`);
+    }
+    const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units);
+    if (job.toolJobId && (!Number.isFinite(units) || seconds > units)) {
+      throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'The video is longer than the approved seconds');
+    }
+    const client = new RunwareClient(this.key(await this.jobCredentials(job, 'runware')));
+    const first = firstId !== undefined ? await this.sources.resolve(job.ownerId, String(firstId), 'image') : undefined;
+    const last = lastId !== undefined ? await this.sources.resolve(job.ownerId, String(lastId), 'image') : undefined;
+    const taskUUID = RunwareClient.newTaskId();
+    let task: Record<string, unknown>;
+    try {
+      task = runwareVideoTask(route, { taskUUID, prompt, seconds, resolution: resolution as RunwareVideoResolution,
+        ...(first ? { firstFrameUrl: first.url, ...(last ? { lastFrameUrl: last.url } : {}) } : { aspectRatio: ratio }) });
+    } catch (error) { throw new MediaRouteCompatibilityError('VIDEO_REQUEST_INVALID', error instanceof Error ? error.message : 'Invalid video request'); }
+    job = await this.jobs.transition(job, 'dispatching');
+    await client.submit(task);
+    return this.jobs.transition(job, 'running', taskUUID);
+  }
+
   private async pollRunwareLipsync(job: MediaJob): Promise<MediaJob> {
     const client = new RunwareClient(this.key(await this.jobCredentials(job, 'runware')));
     const begun = await this.jobs.beginPoll(job); job = begun.job;
@@ -993,8 +1042,11 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     if (micros === null) throw new Error('Completed lip-sync cost is not available yet');
     const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units);
     const upscale = isRunwareUpscaleVideoModel(job.model);
-    const route = upscale ? undefined : isRunwareBackgroundVideoModel(job.model) ? runwareBackgroundVideoRoute(job.model) : runwareLipsyncRoute(job.model);
-    const cap = upscale
+    const made = isRunwareVideoModel(job.model);
+    const route = upscale || made ? undefined : isRunwareBackgroundVideoModel(job.model) ? runwareBackgroundVideoRoute(job.model) : runwareLipsyncRoute(job.model);
+    const cap = made
+      ? runwareVideoCapMicros(runwareVideoRoute(job.model), String((await this.jobs.readWork(job)).request.resolution ?? '') === '1080p' ? '1080p' : '480p', Number.isFinite(units) ? units : runwareVideoRoute(job.model).maxSeconds)
+      : upscale
       ? runwareUpscaleCapMicros(job.model, String((await this.jobs.readWork(job)).request.resolution ?? ''), Number.isFinite(units) ? units : 60)
       : route!.maxMicrosPerSecond * Math.max(1, Number.isFinite(units) ? units : route!.maxSeconds);
     if (micros > cap) {
