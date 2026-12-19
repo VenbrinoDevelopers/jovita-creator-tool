@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import sharp from 'sharp';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ToolComputeService } from '../../src/tools/tool-compute.service.js';
@@ -209,6 +210,35 @@ it('a JPEG or WebP picture from the model is stored in its own format, not refus
   expect((result.assets as any[])[0].attachmentId).toBe('att_generated');
   expect((uploads.storeWorkerOutput.mock.calls[0]![1] as any).mimeType).toBe(`image/${format}`);
  }
+});
+it('the provider\'s extra encrypted copy of a picture (image_edit_details) is dropped before the answer is saved',async()=>{
+ // OpenAI picture models, from 19 Dec 2026: the copy is as big as the picture and nothing here uses it.
+ const {service,provider,uploads,records}=fixture();
+ const png=await sharp({create:{width:16,height:16,channels:3,background:'red'}}).png().toBuffer();
+ provider.invokeTool.mockResolvedValue({result:{created:1,data:[{b64_json:png.toString('base64'),media_type:'image/png',image_edit_details:[{type:'image_edit.encrypted',data:'g'.repeat(100000)}]}]},providerCostMicros:89715} as never);
+ const result=await service.execute({...video,kind:'image',callId:'edit-details',key:'image:openai/gpt-image-2.6-sunburst:medium-2048x2048-budget:image',request:{prompt:'Armour sheet',size:'2048x2048',quality:'medium',output_format:'png'},allowance:{units:1,unitCostUsdMicros:1000000,ceilingUsdMicros:1000000}});
+ expect((result.assets as any[])[0]).toMatchObject({attachmentId:'att_generated',size:png.length});
+ expect(result.providerCostMicros).toBe(89715);
+ const saved=records.get('testing:job_native123:edit-details').providerResultEncrypted as string;
+ expect(saved).not.toContain('image_edit_details');
+ expect(JSON.parse(saved)).toEqual({result:{created:1,data:[{b64_json:png.toString('base64')}]},providerCostMicros:89715});
+ expect(uploads.storeWorkerOutput).toHaveBeenCalledTimes(1);
+});
+it('a picture answer too big for one database record is stored at once, not saved for a retry',async()=>{
+ // A 16 MB database record cannot hold it; before 19 Dec 2026 the save failed and the paid picture was lost.
+ const {service,provider,uploads,records}=fixture();
+ const noise=randomBytes(2048*2048*3);
+ const png=await sharp(noise,{raw:{width:2048,height:2048,channels:3}}).png({compressionLevel:0}).toBuffer();
+ expect(png.length).toBeGreaterThan(12*1000*1000);
+ provider.invokeTool.mockResolvedValue({result:{data:[{b64_json:png.toString('base64')}]},providerCostMicros:95000} as never);
+ const input={...video,kind:'image',callId:'big-sheet',key:'image:openai/gpt-image-2.6-sunburst:medium-2048x2048-budget:image',request:{prompt:'Armour sheet',size:'2048x2048',quality:'medium',output_format:'png'},allowance:{units:1,unitCostUsdMicros:1000000,ceilingUsdMicros:1000000}};
+ const result=await service.execute(input);
+ expect((result.assets as any[])[0]).toMatchObject({attachmentId:'att_generated',size:png.length});
+ const record=records.get('testing:job_native123:big-sheet');
+ expect(record.state).toBe('done');
+ expect(record.providerResultEncrypted).toBeUndefined();
+ expect(await service.execute(input)).toEqual(result);
+ expect(provider.invokeTool).toHaveBeenCalledTimes(1);expect(uploads.storeWorkerOutput).toHaveBeenCalledTimes(1);
 });
 it('a picture the agent just attached (10-minute upload life, job starts seconds later) is accepted for an image call',async()=>{
  const {service,provider,uploads}=fixture();

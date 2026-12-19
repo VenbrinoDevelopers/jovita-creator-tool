@@ -28,6 +28,12 @@ import { BuiltinOperationCatalog } from '../../catalog/builtin-operation.catalog
 import { mapOpenRouterRequest, mapOpenRouterResult } from './openrouter.mapper.js';
 
 const MAX_INLINE_IMAGE_RESPONSE_BYTES = 10 * 1024 * 1024;
+// A tool's picture arrives inline as base64 text, about 4/3 of the file. Since 19 Dec 2026 OpenAI picture models
+// also send `image_edit_details`, an encrypted copy about as big as the picture, so the answer is about 2.7 times
+// the file: a 6 MB Sunburst 2K PNG came as 15.6 MiB and the old 10 MiB limit refused it after the provider had
+// already made (and billed) it. A stored picture may be up to 20 MiB (runtime resource limit): 2 x 4/3 x 20 MiB
+// is about 54 MiB. Tool calls drop the extra copy right after reading (ToolComputeService).
+export const MAX_TOOL_INLINE_IMAGE_RESPONSE_BYTES = 56 * 1024 * 1024;
 const STRUCTURED_GENERATION_TIMEOUT_MS = 300_000;
 // Keep the authoritative provider deadline below the 330-second broker and
 // 360-second mini-app deadlines so a provider response wins every race.
@@ -90,10 +96,10 @@ export class OpenRouterModelEngine {
         const config = input.credentialCreatorId
             ? await this.credentials.resolveCreator(input.environment, input.credentialCreatorId, this.providerId)
             : await this.credentials.resolveEnvironment(input.environment, this.providerId);
-        return this.invokeWithConfig(input, config);
+        return this.invokeWithConfig(input, config, MAX_TOOL_INLINE_IMAGE_RESPONSE_BYTES);
     }
 
-    private async invokeWithConfig(input: Pick<CapabilityCallInput, 'ownerId' | 'capability' | 'payload' | 'signal'>, config: Record<string, unknown>): Promise<CapabilityCallResult> {
+    private async invokeWithConfig(input: Pick<CapabilityCallInput, 'ownerId' | 'capability' | 'payload' | 'signal'>, config: Record<string, unknown>, maxImageResponseBytes = MAX_INLINE_IMAGE_RESPONSE_BYTES): Promise<CapabilityCallResult> {
         const mappedInput =
             input.capability === OPENROUTER_TRANSCRIPTION_CAPABILITY
                 ? await this.prepareTranscriptionPayload(input)
@@ -131,7 +137,7 @@ export class OpenRouterModelEngine {
         const options = {
             maxResponseBytes:
                 input.capability === 'openrouter.images.generate'
-                    ? MAX_INLINE_IMAGE_RESPONSE_BYTES
+                    ? maxImageResponseBytes
                     : input.capability === OPENROUTER_TRANSCRIPTION_CAPABILITY
                       ? 8 * 1024 * 1024
                       : undefined,

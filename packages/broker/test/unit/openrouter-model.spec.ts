@@ -384,6 +384,33 @@ describe('OpenRouterModelEngine', () => {
         },
     );
 
+    it('a tool picture answer over 10 MiB is read in full; calls outside tools keep the 10 MiB limit', async () => {
+        // Production, 19 Dec 2026: a detailed 2K Sunburst PNG (over about 7.8 MB) is more than 10 MiB as base64 text.
+        // Measured on development the same day: 7.5 MB of picture text plus 7.5 MB of `image_edit_details`.
+        const body = JSON.stringify({ data: [{ b64_json: 'A'.repeat(12 * 1024 * 1024), media_type: 'image/png',
+            image_edit_details: [{ type: 'image_edit.encrypted', data: 'g'.repeat(12 * 1024 * 1024) }] }], usage: { cost: 0.09 } });
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status: 200, headers: { 'content-type': 'application/json' } })));
+        const credentials = { resolve: vi.fn().mockResolvedValue({ apiKey: 'test-key' }),
+            resolveEnvironment: vi.fn().mockResolvedValue({ apiKey: 'test-key' }) };
+        const adapter = new OpenRouterModelEngine(credentials as never);
+        const call = { environment: 'development', ownerId: 'owner-1', capability: 'openrouter.images.generate',
+            payload: { model: 'openai/gpt-image-2.6-sunburst', prompt: 'character sheet', size: '2048x2048', n: 1 } };
+        const tool = await adapter.invokeTool(call);
+        expect(((tool.result as any).data[0].b64_json as string).length).toBe(12 * 1024 * 1024);
+        expect(tool.providerCostMicros).toBe(90000);
+        await expect(adapter.invoke({ ...call, packId: 'character-studio' })).rejects.toMatchObject({
+            name: 'ProviderOutcomeUnknownError' });
+    });
+
+    it('a tool picture answer over the 56 MiB tool limit is still refused', async () => {
+        const body = JSON.stringify({ data: [{ b64_json: 'A'.repeat(57 * 1024 * 1024) }] });
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status: 200 })));
+        const adapter = new OpenRouterModelEngine({ resolveEnvironment: vi.fn().mockResolvedValue({ apiKey: 'test-key' }) } as never);
+        await expect(adapter.invokeTool({ environment: 'development', ownerId: 'owner-1', capability: 'openrouter.images.generate',
+            payload: { model: 'openai/gpt-image-2.6-sunburst', prompt: 'character sheet', n: 1 } })).rejects.toMatchObject({
+            name: 'ProviderOutcomeUnknownError' });
+    });
+
     it('finds IMAGE_OTHER in bounded raw metadata after a generic reason field', async () => {
         vi.stubGlobal(
             'fetch',

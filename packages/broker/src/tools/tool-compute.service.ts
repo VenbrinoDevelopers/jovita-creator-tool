@@ -59,6 +59,24 @@ export interface ToolComputeRequest {
 }
 
 /** Authenticated server approvals select compute directly. No pack, installation or signed pack operation is involved. */
+/**
+ * A picture answer with only what the tool path uses: each picture's bytes or link. Providers add large extras
+ * (OpenAI's encrypted `image_edit_details`, as big as the picture itself); they are not stored or saved.
+ */
+export function toolImageResult<T extends { result: unknown }>(answer: T): T {
+  const body = answer.result as Record<string, unknown> | null;
+  if (!body || typeof body !== 'object' || !Array.isArray(body.data)) return answer;
+  const data = (body.data as unknown[]).map(item => {
+    if (!item || typeof item !== 'object') return item;
+    const { b64_json, url } = item as Record<string, unknown>;
+    return { ...(b64_json !== undefined ? { b64_json } : {}), ...(url !== undefined ? { url } : {}) };
+  });
+  return { ...answer, result: { ...body, data } };
+}
+
+/** Largest provider answer kept in a tool_compute_calls record (MongoDB allows 16 MB for the whole record). */
+export const MAX_SAVED_PROVIDER_RESULT_CHARS = 15 * 1024 * 1024;
+
 @Injectable()
 export class ToolComputeService {
   constructor(private readonly media: MediaJobService, private readonly openrouter: OpenRouterModelEngine,
@@ -253,7 +271,7 @@ export class ToolComputeService {
         runwareImageUrl = links[0];
         runwareBackground = links[1] ? { imageUrl: links[1] } : typeof colour === 'string' ? { colour } : undefined;
       }
-      const result = upscaleImage
+      const answered = upscaleImage
         ? await this.runwareUpscales.upscale({ environment: input.environment, creatorId: input.credentialCreatorId!, model: model!, ...upscaleImage })
         : runwareImage
         ? await this.runwareImages.removeBackground({ environment: input.environment, creatorId: input.credentialCreatorId!, model: model!, imageUrl: runwareImageUrl!, ...(runwareBackground ? { background: runwareBackground } : {}) })
@@ -264,8 +282,14 @@ export class ToolComputeService {
         : input.provider === 'openai'
         ? await this.images.generate({ environment: input.environment, ownerId: input.ownerId, key: input.key, request, credentialCreatorId: input.credentialCreatorId })
         : await this.openrouter.invokeTool({ environment: input.environment, ownerId: input.ownerId, capability, payload: request, credentialCreatorId: input.credentialCreatorId });
-      await this.calls.updateOne(scope, { $set: { state: 'processing', providerResultEncrypted: this.crypto.encrypt(JSON.stringify(result)) } }).exec();
-      saved = true;
+      const result = kind === 'image' ? toolImageResult(answered) : answered;
+      // The paid answer is saved first, so a retry of this call can finish it without paying again. One database
+      // record holds at most 16 MB; a bigger answer (a large inline picture) is stored straight away instead.
+      const providerResultEncrypted = this.crypto.encrypt(JSON.stringify(result));
+      if (providerResultEncrypted.length <= MAX_SAVED_PROVIDER_RESULT_CHARS) {
+        await this.calls.updateOne(scope, { $set: { state: 'processing', providerResultEncrypted } }).exec();
+        saved = true;
+      }
       return await this.finishSynchronous(input, scope, result);
     } catch (error) {
       if (!saved) await this.calls.updateOne(scope, { $set: { state: 'unknown' } }).exec();
