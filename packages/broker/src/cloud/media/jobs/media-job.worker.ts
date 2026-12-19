@@ -84,9 +84,16 @@ export function openRouterVideoPayload(payload: Record<string, unknown>, catalog
   return payload;
 }
 
+/** The only clip sizes Muse Video 2 accepts as a reference (measured 17 Dec 2026), by shape. */
+const MUSE_CLIP_SIZES: Readonly<Record<string, { width: number; height: number }>> = {
+  '16:9': { width: 1280, height: 720 }, '9:16': { width: 720, height: 1280 }, '4:3': { width: 960, height: 720 },
+  '3:4': { width: 720, height: 960 }, '1:1': { width: 720, height: 720 }, '21:9': { width: 1680, height: 720 },
+};
 const REFERENCE_LIMITS: Readonly<Record<string, { image: number; video: number; audio: number }>> = {
   'alibaba/happywan': { image: 50, video: 10, audio: 10 },
   'alibaba/happywan-prime': { image: 50, video: 10, audio: 10 },
+  // Create Video (17 Dec 2026): Muse Video 2 follows pictures (1 tested; kept to 4). Its guide clips need exact sizes, so none here.
+  'meta/muse-video-2': { image: 4, video: 0, audio: 0 },
 };
 
 export class MediaRouteCompatibilityError extends Error {
@@ -1953,7 +1960,10 @@ export class MediaJobWorker implements OnApplicationBootstrap {
           // last frame held a little longer, and the result is cut back to the clip, so nothing of the performance is lost.
           const target = workflow.durationMapping === 'explicit' ? workflow.seconds
             : workflow.durationMapping === 'follow' ? Math.min(workflow.maxSeconds, (workflow.source.durationMs + 400) / 1000) : undefined;
-          const ready = await this.processing.providerCopy(path, probe, directory, target);
+          // Muse Video 2 (19 Dec 2026) only takes a clip at one of its own sizes: the copy it gets is fitted to the approved shape.
+          const exact = request.model === 'meta/muse-video-2' ? MUSE_CLIP_SIZES[String(request.aspect_ratio)] : undefined;
+          if (request.model === 'meta/muse-video-2' && !exact) throw new MediaRouteCompatibilityError('VIDEO_ASPECT_RATIO_UNSUPPORTED', 'Selected video route cannot take a clip of this shape');
+          const ready = await this.processing.providerCopy(path, probe, directory, target, exact);
           if (ready) {
             const stored = await this.uploads.storeWorkerOutput(job.ownerId, { ...ready, kind: 'video', sourceKey: `${job.jobId}:remix-source` });
             source = await this.sources.resolve(job.ownerId, String(stored.attachmentId), 'video');
@@ -2028,7 +2038,8 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     if (TALKING_VIDEO_MODELS.has(String(rest.model))) delete rest.duration;
     if (workflow?.durationMapping === 'follow') rest.duration = -1;
     // The clip's own sound is put back afterwards (or left out); a made-up soundtrack is wasted and can be refused.
-    if (workflow && workflow.audio === 'local-source') rest.generate_audio = false;
+    // Muse Video 2 always makes sound and refuses the switch; its sound is replaced or removed afterwards like any other.
+    if (workflow && workflow.audio === 'local-source' && rest.model !== 'meta/muse-video-2') rest.generate_audio = false;
     if (workflow?.resolution === 'source') delete rest.resolution;
     return {
       ...rest,
@@ -2198,6 +2209,8 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       'alibaba/happywan-prime:480p': { sku: 'duration_seconds_480p', maximum: 0.068 },
       'alibaba/happywan-prime:720p': { sku: 'duration_seconds_720p', maximum: 0.14 },
       'alibaba/happywan-prime:1080p': { sku: 'duration_seconds_1080p', maximum: 0.28 },
+      // Create Video (17 Dec 2026): Muse Video 2 is $0.08 a second at 720p; a higher price pauses submission.
+      'meta/muse-video-2:720p': { sku: 'video_output_seconds_720p', maximum: 0.08 },
       // Talking Avatars runs on Monid (Wan 2.7); its price guard is in dispatchMonidVideo.
     };
     const priceLimit = priceLimits[`${model}:${resolution}`];

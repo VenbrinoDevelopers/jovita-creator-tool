@@ -292,7 +292,8 @@ export class MediaProcessingService {
   }
 
   /** An upright H.264 MP4 for providers, or nothing when the clip already is one. */
-  async providerCopy(path: string, probe: ProbedMedia, directory: string, seconds?: number): Promise<ProcessedMediaFile | undefined> {
+  /** `exact` is a size the provider insists on: the copy fills it (scaled, the overhang cropped evenly), whatever the clip was. */
+  async providerCopy(path: string, probe: ProbedMedia, directory: string, seconds?: number, exact?: { width: number; height: number }): Promise<ProcessedMediaFile | undefined> {
     const known = probe.container && probe.videoCodec;
     const ready = (probe.container === 'mp4' || probe.container === 'mov') && probe.videoCodec === 'h264' && !probe.rotated
       && (!probe.hasAudio || probe.audioCodec === 'aac') && Number(probe.width) % 2 === 0 && Number(probe.height) % 2 === 0;
@@ -300,11 +301,12 @@ export class MediaProcessingService {
     // Asked for more seconds than the clip has, a model slows the performance down to fill them. The last frame is
     // held instead, and that held end is what gets cut from the result.
     const short = seconds !== undefined && seconds * 1000 - (probe.videoEndMs ?? probe.videoDurationMs ?? probe.durationMs) > 60;
-    if (!known || (ready && !short)) return undefined;
+    const sized = !exact || (!probe.rotated && Number(probe.width) === exact.width && Number(probe.height) === exact.height);
+    if (!known || (ready && !short && sized)) return undefined;
     const output = join(directory, 'provider-source.mp4');
     const hold = short ? ',tpad=stop_mode=clone:stop_duration=3' : '';
     await this.run(this.ffmpeg(), ['-nostdin', '-y', '-i', path, '-map', '0:v:0', '-map', '0:a:0?',
-      '-vf', `scale=trunc(iw/2)*2:trunc(ih/2)*2${hold}`, ...(short && probe.hasAudio ? ['-af', 'apad'] : []), ...(short ? ['-t', String(seconds)] : []), '-c:v', 'libx264', '-crf', '18', '-pix_fmt', 'yuv420p',
+      '-vf', `${exact ? `scale=${exact.width}:${exact.height}:force_original_aspect_ratio=increase,crop=${exact.width}:${exact.height},setsar=1` : 'scale=trunc(iw/2)*2:trunc(ih/2)*2'}${hold}`, ...(short && probe.hasAudio ? ['-af', 'apad'] : []), ...(short ? ['-t', String(seconds)] : []), '-c:v', 'libx264', '-crf', '18', '-pix_fmt', 'yuv420p',
       '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', output], 300_000);
     return this.receipt(output, 'clip.mp4', 'video/mp4', 'video');
   }

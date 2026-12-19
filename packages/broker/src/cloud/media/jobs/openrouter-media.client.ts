@@ -23,6 +23,8 @@ const VIDEO_MODELS = new Set([
   'heygen/heygen-avatar-6-turbo',
   // Create Video (9 Dec 2026): Alibaba HappyWan and its faster Prime, 2-45 s, 480p/720p/1080p, first and last frame.
   'alibaba/happywan', 'alibaba/happywan-prime',
+  // Create Video (17 Dec 2026): Meta Muse Video 2, 4-30 s, 720p only, sound always on, no first or last frame.
+  'meta/muse-video-2',
 ]);
 // Speech models and their request shapes live in speech-models.ts.
 const SPEECH_MODELS = new Set(Object.keys(SPEECH_MODEL_SPECS));
