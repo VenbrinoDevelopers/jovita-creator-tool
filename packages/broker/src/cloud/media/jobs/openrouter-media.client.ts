@@ -58,6 +58,15 @@ export function openRouterMediaCost(body: Record<string, unknown>): number | nul
   return Number.isSafeInteger(micros) ? micros : null;
 }
 
+/**
+ * The provider finished, but its result link is not on storage we accept for it. Trying again cannot change the
+ * link, so the worker ends the job at once instead of retrying.
+ */
+export class MediaOutputLinkError extends Error {
+  readonly code = 'PROVIDER_OUTPUT_LINK_REJECTED';
+  constructor(message: string) { super(message); this.name = 'MediaOutputLinkError'; }
+}
+
 export class MediaProviderRejection extends Error {
   constructor(readonly status: number, readonly providerCode?: string, readonly providerMessage?: string) {
     super(`Media provider rejected the request (${status})`);

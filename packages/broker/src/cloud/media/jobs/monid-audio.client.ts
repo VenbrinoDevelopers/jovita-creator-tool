@@ -1,5 +1,5 @@
 import { ProviderOutcomeUnknownError } from '../../saas-store/capabilities/capability-operation.types.js';
-import { MediaProviderRejection } from './openrouter-media.client.js';
+import { MediaOutputLinkError, MediaProviderRejection } from './openrouter-media.client.js';
 import { MEDIA_PROVIDER_REQUEST_TIMEOUT_MS } from './media-job-timing.js';
 import { MonidVideoClient, monidRunCostMicros } from './monid-video.client.js';
 
@@ -141,6 +141,13 @@ export function monidAudioBody(route: MonidAudioRoute, input: { voice: string; t
 
 export type MonidAudioState = 'running' | 'completed' | 'failed';
 
+/**
+ * Where HeyGen delivers finished audio: its own site (resource2.heygen.ai, seen 28 Nov 2026) or its own Amazon S3
+ * bucket as a signed link (heygen-resources-prod.s3.amazonaws.com, seen 23 Dec 2026). A bucket name belongs to one
+ * owner, so only that exact bucket passes; no other amazonaws.com host does.
+ */
+export const HEYGEN_AUDIO_HOST = /^(?:(?:[a-z0-9-]+\.)*heygen\.ai|heygen-resources-prod\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com)$/i;
+
 function audioLink(run: Record<string, unknown>): { url?: string; base64?: string } {
   const output = object(run.output);
   const minimax = object(output.data);
@@ -254,9 +261,9 @@ export class MonidAudioClient extends MonidVideoClient {
     }
     let url: URL;
     try { url = new URL(String(link.url)); } catch { throw new Error('Monid returned an invalid audio link'); }
-    const host = route.output === 'heygen-wav' ? /(^|\.)heygen\.ai$/i : route.output === 'minimax-mp3' ? /^minimax-[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com$/i : /^sfs\.monid\.ai$/i;
+    const host = route.output === 'heygen-wav' ? HEYGEN_AUDIO_HOST : route.output === 'minimax-mp3' ? /^minimax-[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com$/i : /^sfs\.monid\.ai$/i;
     if (url.protocol !== 'https:' || !host.test(url.hostname) || url.username || url.password) {
-      throw new Error('Monid audio link is not on the expected storage');
+      throw new MediaOutputLinkError('Monid audio link is not on the expected storage');
     }
     const response = await this.fetcher(url, {
       redirect: 'error', headers: { 'User-Agent': 'jovita-media-worker/1.0' },

@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { MediaJobService } from './media-job.service.js';
-import { MediaProviderRejection, OpenRouterMediaClient, openRouterMediaCost, stageProviderMedia, normalizeLyriaAudio } from './openrouter-media.client.js';
+import { MediaOutputLinkError, MediaProviderRejection, OpenRouterMediaClient, openRouterMediaCost, stageProviderMedia, normalizeLyriaAudio } from './openrouter-media.client.js';
 import { ElevenLabsMediaClient } from './elevenlabs-media.client.js';
 import { WiroVideoClient, isWiroVideoModel, wiroChargedMicros, wiroCostCapMicros, wiroCredentials, wiroRequestFromPayload, wiroVideoEvidence, wiroVideoInput, wiroVideoRoute, wiroVideoState } from './wiro-video.client.js';
 import { isSpeechModel, speechModelSpec, speechProviderPayload } from './speech-models.js';
@@ -103,6 +103,12 @@ export class MediaRouteCompatibilityError extends Error {
     this.name = 'MediaRouteCompatibilityError';
   }
 }
+
+/**
+ * How many tries a finished provider result gets to be stored before the job ends as failed. Each try is about 10 s
+ * apart. Kept below the store's 50-try dead-letter limit, because dead-lettered results are put back in the queue.
+ */
+export const ASSET_PERSIST_MAX_ATTEMPTS = 40;
 
 export class MediaOutputValidationError extends Error {
   constructor(readonly code: string, message: string) {
@@ -283,6 +289,21 @@ export class MediaJobWorker implements OnApplicationBootstrap {
           await this.jobs.release(job, error.retryAfterMs ?? 60_000).catch(() => undefined);
         }
         return;
+      }
+      // The provider finished and its cost is known, but the result cannot be stored. End the job instead of retrying
+      // for ever: at once for a link we will never accept or when the caller has already given up, otherwise after
+      // ASSET_PERSIST_MAX_ATTEMPTS tries. (Before 23 Dec 2026 such a job was retried every 10 s without end.)
+      if (job.providerState === 'succeeded' && job.assetState === 'pending'
+        && job.providerCostMicros !== null && job.providerCostMicros !== undefined) {
+        const code = error instanceof MediaOutputLinkError ? error.code
+          : job.cancellationRequested ? 'CANCELLED_BEFORE_DELIVERY'
+          : job.attempts >= ASSET_PERSIST_MAX_ATTEMPTS ? 'ASSET_PERSISTENCE_FAILED' : undefined;
+        if (code) {
+          this.logger.warn(`media_asset_failed jobId=${job.jobId} provider=${job.provider} code=${code} attempts=${job.attempts} reason=${error instanceof Error ? error.message.slice(0, 300) : String(error)}`);
+          job = await this.jobs.assetFailed(job, code);
+          await this.settle(job);
+          return;
+        }
       }
       if (job.providerState === 'dispatching') {
         job = await this.jobs.terminal(job, 'failed', { rejected: true, reason: error instanceof Error ? error.message : 'provider rejection' }, 'PROVIDER_REJECTED');

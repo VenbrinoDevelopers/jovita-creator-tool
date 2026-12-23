@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ProviderOutcomeUnknownError } from '../../saas-store/capabilities/capability-operation.types.js';
-import { MediaProviderRejection } from './openrouter-media.client.js';
+import { MediaOutputLinkError, MediaProviderRejection } from './openrouter-media.client.js';
 import { MEDIA_PROVIDER_REQUEST_TIMEOUT_MS } from './media-job-timing.js';
 
 /**
@@ -191,7 +191,7 @@ export class RunwareClient {
     let url: URL;
     try { url = new URL(String(item.videoURL)); } catch { throw new Error('Runware returned an invalid video link'); }
     if (url.protocol !== 'https:' || !/(^|\.)runware\.ai$/i.test(url.hostname) || url.username || url.password) {
-      throw new Error('Runware video link is not on the expected storage');
+      throw new MediaOutputLinkError('Runware video link is not on the expected storage');
     }
     const response = await this.fetcher(url, {
       redirect: 'error', headers: { 'User-Agent': 'jovita-media-worker/1.0' },
