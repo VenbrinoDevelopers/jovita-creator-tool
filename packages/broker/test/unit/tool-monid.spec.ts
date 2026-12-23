@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ToolComputeService } from '../../src/tools/tool-compute.service.js';
-import { ToolMonidService } from '../../src/tools/tool-monid.service.js';
+import { ToolMonidService, monidRefusalReason } from '../../src/tools/tool-monid.service.js';
 
 const key = 'data:anyapi/tiktok.search_keyword:call';
 const request = { provider: 'anyapi', endpoint: '/tiktok.search_keyword', input: { query: 'easy dinner' } };
@@ -47,7 +47,7 @@ describe('tool social data (Monid)', () => {
     const out = await new ToolMonidService(credentials as never).run({ environment: 'testing', creatorId: 'creator_1', key: 'data:anyapi/youtube.search_shorts:call',
       request: { provider: 'anyapi', endpoint: '/youtube.search_shorts', input: { query: 'cats' } } });
     vi.useRealTimers();
-    expect(JSON.parse(fetch.mock.calls[0]![1].body)).toEqual({ provider: 'anyapi', endpoint: '/youtube.search_shorts', input: { body: { query: 'cats', route: 'giraffe' } } });
+    expect(JSON.parse(fetch.mock.calls[0]![1].body)).toEqual({ provider: 'anyapi', endpoint: '/youtube.search_shorts', input: { body: { query: 'cats', route: 'scrapecreators' } } });
     expect(out).toEqual({ result: { found: true, data: { shorts: [] } }, providerCostMicros: 1200, providerRequestId: 'r1' });
     expect(credentials.resolveCreator).toHaveBeenCalledWith('testing', 'creator_1', 'monid');
   });
@@ -72,16 +72,22 @@ describe('tool social data (Monid)', () => {
   });
   it('allows hashtag, sound, creator and trending searches on their pinned routes', () => {
     const tag = ToolMonidService.prepare('data:anyapi/tiktok.hashtag_videos:call', { provider: 'anyapi', endpoint: '/tiktok.hashtag_videos', input: { hashtag: 'dancechallenge' } });
-    expect(tag.input).toEqual({ hashtag: 'dancechallenge', route: 'owl' });
-    expect(ToolMonidService.prepare('data:anyapi/tiktok.song_videos:call', { provider: 'anyapi', endpoint: '/tiktok.song_videos', input: { clipId: '7458097603197029150' } }).input.route).toBe('bison');
-    expect(ToolMonidService.prepare('data:anyapi/tiktok.profile_videos:call', { provider: 'anyapi', endpoint: '/tiktok.profile_videos', input: { handle: 'angelaandchelsea' } }).input.route).toBe('koala');
+    expect(tag.input).toEqual({ hashtag: 'dancechallenge', route: 'bluejay' });
+    expect(ToolMonidService.prepare('data:anyapi/tiktok.song_videos:call', { provider: 'anyapi', endpoint: '/tiktok.song_videos', input: { clipId: '7458097603197029150' } }).input.route).toBe('flamingo');
+    expect(ToolMonidService.prepare('data:anyapi/tiktok.profile_videos:call', { provider: 'anyapi', endpoint: '/tiktok.profile_videos', input: { handle: 'angelaandchelsea' } }).input.route).toBe('bluejay');
     const trending = ToolMonidService.prepare('data:everyinfra/tiktok/trending_hashtags:call', { provider: 'everyinfra', endpoint: '/tiktok/trending_hashtags', input: { country: 'US', time_window: '7d' } });
     expect(trending).toMatchObject({ provider: 'everyinfra', endpoint: '/tiktok/trending_hashtags', input: { country: 'US', time_window: '7d' } });
     expect(() => ToolMonidService.prepare('data:anyapi/tiktok.hashtag_videos:call', { provider: 'anyapi', endpoint: '/tiktok.hashtag_videos', input: { hashtag: 'x', route: 'fox' } })).toThrow('approved data route');
   });
   it('allows the TikTok download endpoint on its pinned cheap route', () => {
     const prepared = ToolMonidService.prepare('data:anyapi/tiktok.video_download:call', { provider: 'anyapi', endpoint: '/tiktok.video_download', input: { url: 'https://www.tiktok.com/@a/video/1' } });
-    expect(prepared.input).toEqual({ url: 'https://www.tiktok.com/@a/video/1', route: 'bison' });
+    expect(prepared.input).toEqual({ url: 'https://www.tiktok.com/@a/video/1', route: 'armadillo' });
     expect(prepared.rule.maxCostMicros).toBe(800);
+  });
+  it("keeps Monid's own reason for a refusal, cut short", () => {
+    expect(monidRefusalReason({ error: { code: 'VALIDATION_FAILED', message: 'Invalid input: Unknown route for /tiktok.search_keyword; one of: osprey' } }))
+      .toBe('VALIDATION_FAILED: Invalid input: Unknown route for /tiktok.search_keyword; one of: osprey');
+    expect(monidRefusalReason({})).toBe('no reason given');
+    expect(monidRefusalReason({ error: { message: 'x'.repeat(900) } }).length).toBe(300);
   });
 });
