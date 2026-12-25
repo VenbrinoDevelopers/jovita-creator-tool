@@ -148,6 +148,13 @@ export type MonidAudioState = 'running' | 'completed' | 'failed';
  */
 export const HEYGEN_AUDIO_HOST = /^(?:(?:[a-z0-9-]+\.)*heygen\.ai|heygen-resources-prod\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com)$/i;
 
+/**
+ * Where MiniMax delivers a finished song: its Alibaba storage bucket (minimax-….oss-….aliyuncs.com, seen 28 Nov 2026)
+ * or its own CDN (speech.cdn.minimax.io, seen 25 Dec 2026). Only bucket names that start with "minimax-" and hosts
+ * under minimax.io pass; no other aliyuncs.com host does.
+ */
+export const MINIMAX_AUDIO_HOST = /^(?:minimax-[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com|(?:[a-z0-9-]+\.)*minimax\.io)$/i;
+
 function audioLink(run: Record<string, unknown>): { url?: string; base64?: string } {
   const output = object(run.output);
   const minimax = object(output.data);
@@ -261,7 +268,7 @@ export class MonidAudioClient extends MonidVideoClient {
     }
     let url: URL;
     try { url = new URL(String(link.url)); } catch { throw new Error('Monid returned an invalid audio link'); }
-    const host = route.output === 'heygen-wav' ? HEYGEN_AUDIO_HOST : route.output === 'minimax-mp3' ? /^minimax-[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com$/i : /^sfs\.monid\.ai$/i;
+    const host = route.output === 'heygen-wav' ? HEYGEN_AUDIO_HOST : route.output === 'minimax-mp3' ? MINIMAX_AUDIO_HOST : /^sfs\.monid\.ai$/i;
     if (url.protocol !== 'https:' || !host.test(url.hostname) || url.username || url.password) {
       throw new MediaOutputLinkError('Monid audio link is not on the expected storage');
     }

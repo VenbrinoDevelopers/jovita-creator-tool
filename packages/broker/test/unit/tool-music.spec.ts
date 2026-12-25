@@ -91,6 +91,11 @@ describe('MiniMax Music on Monid', () => {
     const client = new MonidAudioClient('test-only', fetcher as never);
     expect((await client.audioContent(route, done)).mimeType).toBe('audio/mpeg');
     await expect(client.audioContent(route, { ...done, output: { data: { audio: 'https://evil.aliyuncs.com/a.mp3' } } })).rejects.toThrow('expected storage');
+    // As Monid returned it on 25 Dec 2026: MiniMax's own CDN.
+    expect((await client.audioContent(route, { ...done, output: { data: { audio: 'https://speech.cdn.minimax.io/music/a.mp3?Expires=1&Signature=x', status: 2 } } })).mimeType).toBe('audio/mpeg');
+    for (const bad of ['https://minimax.io.evil.example/a.mp3', 'https://evilminimax.io/a.mp3', 'http://speech.cdn.minimax.io/a.mp3', 'https://user:pw@speech.cdn.minimax.io/a.mp3']) {
+      await expect(client.audioContent(route, { ...done, output: { data: { audio: bad } } })).rejects.toThrow();
+    }
   });
 });
 
