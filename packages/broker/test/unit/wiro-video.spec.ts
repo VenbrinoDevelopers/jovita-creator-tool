@@ -3,6 +3,7 @@ import {
   WiroVideoClient, WIRO_VIDEO_ROUTES, isWiroVideoModel, wiroChargedMicros, wiroCostCapMicros, wiroCredentials,
   wiroRequestFromPayload, wiroVideoEvidence, wiroVideoInput, wiroVideoState, wiroVideoRoute,
 } from '../../src/cloud/media/jobs/wiro-video.client.js';
+import { classifyMediaFailure } from '../../src/cloud/media/jobs/media-failure.js';
 import { MediaProviderRejection } from '../../src/cloud/media/jobs/openrouter-media.client.js';
 import { ProviderOutcomeUnknownError } from '../../src/cloud/saas-store/capabilities/capability-operation.types.js';
 
@@ -88,6 +89,25 @@ describe('Wiro task reading', () => {
     expect(evidence).toEqual({ id: '2221', status: 'completed', wiro_status: 'task_postprocess_end', elapsed_seconds: 61, cost_micros: 512_000,
       provider_message: 'face rejected see [URL]' });
     expect(JSON.stringify(evidence)).not.toContain('cdn1.wiro.ai');
+  });
+
+  it('takes the reason from the output log when Wiro leaves the error empty', () => {
+    // Production, 29 Dec 2026: two Remix runs refused by the content check, reported to the person with no reason.
+    const refused = { id: '10347620', status: 'task_postprocess_end', elapsedseconds: 22, debugerror: '', outputs: [],
+      debugoutput: 'Request started.\nTask failed\nThe request could not be processed because the prompt or reference media did not meet the content policy. Try different reference media or revise the prompt.\n' };
+    // Failed at once, before Wiro has recorded the zero charge.
+    expect(wiroVideoState(refused)).toBe('failed');
+    expect(wiroVideoEvidence(refused)).toEqual({ id: '10347620', status: 'failed', wiro_status: 'task_postprocess_end', elapsed_seconds: 22,
+      provider_message: 'The request could not be processed because the prompt or reference media did not meet the content policy. Try different reference media or revise the prompt.' });
+    expect(classifyMediaFailure({ failureCode: 'PROVIDER_FAILED', evidence: wiroVideoEvidence(refused) }).kind).toBe('safety');
+    // The error field still wins when Wiro fills it, and a link in the log never rides along.
+    expect(wiroVideoEvidence({ ...refused, debugerror: 'GPU out of memory' }).provider_message).toBe('GPU out of memory');
+    expect(wiroVideoEvidence({ ...refused, debugoutput: 'Task failed\nCould not read https://cdn1.wiro.ai/x/in.mp4' }).provider_message).toBe('Could not read [URL]');
+    // A log with only step lines gives no reason, and a finished or running task never takes one from its log.
+    expect('provider_message' in wiroVideoEvidence({ ...refused, debugoutput: 'Request started.\nTask failed\n' })).toBe(false);
+    expect('provider_message' in wiroVideoEvidence(done({ debugoutput: 'Request started.\nDownloading inputs\n' }))).toBe(false);
+    expect('provider_message' in wiroVideoEvidence({ id: '1', status: 'task_start', debugoutput: 'Request started.\nGenerating\n' })).toBe(false);
+    expect(wiroVideoState({ status: 'task_postprocess_end', outputs: [], debugoutput: 'Request started.\nSaving the video\n' })).toBe('running');
   });
 
   it('reads the key from the saved connection', () => {

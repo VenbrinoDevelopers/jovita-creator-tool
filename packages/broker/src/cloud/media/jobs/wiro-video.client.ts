@@ -207,17 +207,36 @@ export function wiroVideoState(task: Record<string, unknown>): WiroVideoState {
   if (FAILED.test(status)) return 'failed';
   if (status !== 'task_postprocess_end') return 'running';
   if (wiroVideoOutputs(task).length) return 'completed';
-  const errored = typeof task.debugerror === 'string' && task.debugerror.trim().length > 0;
+  // Wiro says a refused task failed only in its output log, and records the zero charge a little later.
+  const errored = (typeof task.debugerror === 'string' && task.debugerror.trim().length > 0)
+    || (typeof task.debugoutput === 'string' && /^\s*task failed\.?\s*$/im.test(task.debugoutput));
   return errored || wiroChargedMicros(task) === 0 ? 'failed' : 'running';
+}
+
+/**
+ * Why a task failed, when Wiro left debugerror empty. A refusal by the model's content check is written only in
+ * the task's output log (production, 29 Dec 2026, two Remix runs: "Request started. / Task failed / The request
+ * could not be processed because the prompt or reference media did not meet the content policy..."), so the person
+ * was told to try again. The log's own step lines say nothing and are dropped; what is left is the reason.
+ */
+export function wiroFailureFromOutput(task: Record<string, unknown>): string | undefined {
+  if (typeof task.debugoutput !== 'string') return undefined;
+  const lines = task.debugoutput.split(/\r?\n/).map(line => line.trim())
+    .filter(line => line && !/^(?:request started|task (?:failed|started|ended|cancell?ed)|process(?:ing)? (?:started|ended))\.?$/i.test(line));
+  // The end of the log is where the failure is; an earlier progress line is not the reason.
+  const reason = lines.slice(-3).join(' ').trim();
+  return reason || undefined;
 }
 
 /** Evidence kept on a job: identity, status, timing and cost. Output links are never stored. */
 export function wiroVideoEvidence(task: Record<string, unknown>): Record<string, unknown> {
   const charged = wiroChargedMicros(task);
-  const error = typeof task.debugerror === 'string' && task.debugerror.trim() ? task.debugerror : undefined;
+  const state = wiroVideoState(task);
+  const error = (typeof task.debugerror === 'string' && task.debugerror.trim() ? task.debugerror : undefined)
+    ?? (state === 'failed' ? wiroFailureFromOutput(task) : undefined);
   return {
     id: typeof task.id === 'string' || typeof task.id === 'number' ? String(task.id) : undefined,
-    status: wiroVideoState(task),
+    status: state,
     wiro_status: typeof task.status === 'string' ? task.status : undefined,
     ...(Number.isFinite(Number(task.elapsedseconds)) ? { elapsed_seconds: Number(task.elapsedseconds) } : {}),
     ...(charged !== null ? { cost_micros: charged } : {}),
