@@ -1,8 +1,16 @@
 import { describe, it, expect, vi } from 'vitest';
-import { MediaJobWorker, assertHappyWanTask, happyWanSourceTask, openRouterVideoPayload } from '../../src/cloud/media/jobs/media-job.worker.js';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { MediaProcessingService } from '../../src/cloud/media/jobs/media-processing.service.js';
+import { MediaJobWorker, assertHappyWanTask, happyWanSourceTask, isMp3Source, openRouterVideoPayload } from '../../src/cloud/media/jobs/media-job.worker.js';
 
 function worker() {
-  const sources = { resolve: vi.fn(async (_owner: string, id: string, kind: string) => ({ attachmentId: id, size: 1000, url: `https://owned.example/${id}`, kind })), downloadTo: vi.fn(async () => undefined) };
+  // A sound file is an MP3 unless its id says it is a phone recording (m4a-...).
+  const sources = { resolve: vi.fn(async (_owner: string, id: string, kind: string) => ({ attachmentId: id, size: 1000, url: `https://owned.example/${id}`, kind,
+    ...(kind === 'audio' ? (id.startsWith('m4a-') ? { mimeType: 'audio/mp4', fileName: 'voice note.m4a' } : { mimeType: 'audio/mpeg', fileName: 'song.mp3' }) : {}) })), downloadTo: vi.fn(async () => undefined) };
   const instance = new (MediaJobWorker as any)({}, {}, {}, {}, sources, {}, {}, {}, {});
   instance.sources = sources;
   instance.processing = { probe: vi.fn(async () => ({ durationMs: 5000, width: 480, height: 854, hasAudio: true })) };
@@ -26,6 +34,28 @@ describe('Create Video references (HappyWan)', () => {
     expect(result.reference_attachment_ids).toBeUndefined();
     expect(sources.resolve.mock.calls.every((call) => call[0] === 'owner')).toBe(true);
     expect(sources.resolve.mock.calls[60]![2]).toBe('audio');
+  });
+  it('sends a phone recording (M4A) as an MP3 copy and leaves an MP3 as it is', async () => {
+    const { instance, sources } = worker();
+    instance.processing.referenceAudioMp3 = vi.fn(async (_path: string, _dir: string, name: string) => ({ path: `/tmp/${name}.mp3`, fileName: `${name}.mp3`, mimeType: 'audio/mpeg', size: 10, sha256: 'x' }));
+    instance.uploads = { storeWorkerOutput: vi.fn(async (_owner: string, file: { sourceKey: string }) => ({ attachmentId: `copy-of-${file.sourceKey.split(':')[1]}` })) };
+    const guides = [{ kind: 'image', attachment_id: 'img-0' }, { kind: 'audio', attachment_id: 'aud-0' }, { kind: 'audio', attachment_id: 'm4a-0' }];
+    const result = await instance.materializeVideoRequest({ ownerId: 'owner', jobId: 'media_1' }, request('alibaba/happywan', guides));
+    expect(result.input_references).toEqual([
+      { type: 'image_url', image_url: { url: 'https://owned.example/img-0' } },
+      { type: 'audio_url', audio_url: { url: 'https://owned.example/aud-0' } },
+      { type: 'audio_url', audio_url: { url: 'https://owned.example/copy-of-reference-audio-2' } },
+    ]);
+    expect(instance.processing.referenceAudioMp3).toHaveBeenCalledTimes(1);
+    expect(instance.uploads.storeWorkerOutput).toHaveBeenCalledWith('owner', expect.objectContaining({ kind: 'audio', mimeType: 'audio/mpeg', sourceKey: 'media_1:reference-audio-2' }));
+    expect(sources.resolve.mock.calls.at(-1)).toEqual(['owner', 'copy-of-reference-audio-2', 'audio']);
+  });
+  it('counts a file as MP3 only when both its type and its name say so', () => {
+    expect(isMp3Source({ mimeType: 'audio/mpeg', fileName: 'a.MP3' })).toBe(true);
+    expect(isMp3Source({ mimeType: 'audio/mp4', fileName: 'a.m4a' })).toBe(false);
+    expect(isMp3Source({ mimeType: 'audio/mpeg', fileName: 'a.m4a' })).toBe(false);
+    expect(isMp3Source({ mimeType: 'audio/wav', fileName: 'a.wav' })).toBe(false);
+    expect(isMp3Source({})).toBe(false);
   });
   it('refuses more of a kind than HappyWan takes, sound on other models, and frames with references', async () => {
     const { instance } = worker();
@@ -99,5 +129,27 @@ describe('OpenRouter video payload', () => {
     expect(openRouterVideoPayload({ model: 'x/y', resolution: '720p' }, [])).toEqual({ model: 'x/y', resolution: '720p' });
     expect(openRouterVideoPayload({ model: 'alibaba/wan-3.0', generate_audio: false }, [{ id: 'alibaba/wan-3.0', generate_audio: true }])).toEqual({ model: 'alibaba/wan-3.0', generate_audio: false });
     expect(openRouterVideoPayload({ model: 'x/y', generate_audio: false }, [])).toEqual({ model: 'x/y' });
+  });
+});
+
+describe('reference audio as MP3, with a real file', () => {
+  it('turns a stereo M4A phone recording into an MP3 of the same length and channels, and keeps the original', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'jovita-reference-audio-test-'));
+    const run = promisify(execFile), processing = new MediaProcessingService();
+    try {
+      const source = join(directory, 'voice note.m4a');
+      await run('ffmpeg', ['-nostdin', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3.05', '-ac', '2', '-c:a', 'aac', source]);
+      const before = await processing.probe(source, 'audio');
+      const mp3 = await processing.referenceAudioMp3(source, directory, 'reference-audio-1');
+      expect(mp3.fileName).toBe('reference-audio-1.mp3');
+      expect(mp3.mimeType).toBe('audio/mpeg');
+      const after = await processing.probe(mp3.path, 'audio');
+      expect(after.audioCodec).toBe('mp3');
+      expect(Math.abs(after.durationMs - before.durationMs)).toBeLessThanOrEqual(250);
+      const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=channels', '-of', 'csv=p=0', mp3.path]);
+      expect(stdout.trim()).toBe('2');
+      expect((await processing.probe(source, 'audio')).audioCodec).toBe(before.audioCodec);
+      await expect(processing.referenceAudioMp3(source, directory, '../escape')).rejects.toThrow('Invalid reference audio name');
+    } finally { await rm(directory, { recursive: true, force: true }); }
   });
 });

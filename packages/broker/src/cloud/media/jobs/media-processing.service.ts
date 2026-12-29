@@ -183,6 +183,23 @@ export class MediaProcessingService {
     return this.receipt(output, 'soundtrack.mp3', 'audio/mpeg', 'audio');
   }
 
+  /**
+   * A sound guide for a video model that only takes MP3 (phones save M4A/AAC, which Alibaba HappyWan refuses as
+   * "Unsupported audio format", 28 Dec 2026). Same length and channels, 192 kbps MP3. The input is never overwritten.
+   */
+  async referenceAudioMp3(inputPath: string, directory: string, name = 'reference-audio'): Promise<ProcessedMediaFile> {
+    if (!/^[a-z0-9-]{1,40}$/.test(name)) throw new Error('Invalid reference audio name');
+    const source = await this.probe(inputPath, 'audio');
+    const output = join(directory, `${name}.mp3`);
+    await this.run(this.ffmpeg(), [
+      '-nostdin', '-y', '-i', inputPath, '-vn', '-map', '0:a:0', '-ar', '44100', '-c:a', 'libmp3lame', '-b:a', '192k', output,
+    ], 300_000);
+    // MP3 frames pad the end by a few hundredths of a second; anything more means sound was lost or added.
+    const made = await this.probe(output, 'audio');
+    if (Math.abs(made.durationMs - source.durationMs) > 250) throw new Error('Reference audio changed length when converted');
+    return this.receipt(output, `${name}.mp3`, 'audio/mpeg', 'audio');
+  }
+
   async drivingVoice(inputPath: string, directory: string, minSeconds: number): Promise<ProcessedMediaFile> {
     if (!Number.isFinite(minSeconds) || minSeconds < 0 || minSeconds > 30) throw new Error('Invalid driving voice minimum');
     const output = join(directory, 'driving-voice.mp3');

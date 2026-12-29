@@ -39,6 +39,10 @@ const TALKING_VIDEO_MODELS = new Set(['alibaba/wan2.7-i2v', 'heygen/heygen-avata
  * Create Video references (9 Dec 2026): Alibaba HappyWan's reference-to-video takes up to 50 pictures, 10 clips and
  * 10 sound clips as `input_references` (frames win when both are sent, so a run sends one or the other).
  */
+/** True when a sound file is already MP3 by both its type and its name; anything else is converted before a video model gets it. */
+export function isMp3Source(source: { mimeType?: string; fileName?: string }): boolean {
+  return String(source.mimeType ?? '').toLowerCase().split(';')[0]!.trim() === 'audio/mpeg' && /\.mp3$/i.test(String(source.fileName ?? ''));
+}
 /** HappyWan's tasks: generate (default), edit a clip by instruction (follows its length), extend a clip. */
 const HAPPYWAN_MODELS = new Set(['alibaba/happywan', 'alibaba/happywan-prime']);
 const HAPPYWAN_TASKS = new Set(['generate', 'edit', 'extend']);
@@ -2075,8 +2079,10 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         const kind = row.kind as 'image' | 'video' | 'audio';
         counts[kind] = (counts[kind] ?? 0) + 1;
         if (limits && counts[kind]! > limits[kind]) throw new Error(`At most ${limits[kind]} ${kind} references`);
-        const source = await this.sources.resolve(job.ownerId, row.attachment_id, kind);
+        let source = await this.sources.resolve(job.ownerId, row.attachment_id, kind);
         await this.validateProviderSource(source, kind, String(request.model));
+        // Phones save sound as M4A, which the provider refuses ("Unsupported audio format"). It gets an MP3 copy; the owner's file stays as it is.
+        if (kind === 'audio' && !isMp3Source(source)) source = await this.mp3ReferenceCopy(job, source, counts[kind]!);
         const property = kind === 'image' ? 'image_url' : kind === 'video' ? 'video_url' : 'audio_url';
         references.push({ type: property, [property]: { url: source.url } });
       }
@@ -2120,6 +2126,18 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       ...(references.length ? { input_references: references } : {}),
       ...(providerKeyframes.length ? { provider: { options: { runway: { keyframes: providerKeyframes } } } } : {}),
     };
+  }
+
+  /** Stores an MP3 copy of a sound guide and returns it as the source to send. */
+  private async mp3ReferenceCopy(job: MediaJob, source: ResolvedMediaSource, index: number): Promise<ResolvedMediaSource> {
+    const directory = await mkdtemp(join(tmpdir(), 'jovita-reference-audio-'));
+    try {
+      const path = join(directory, 'source');
+      await this.sources.downloadTo(source, path);
+      const mp3 = await this.processing.referenceAudioMp3(path, directory, `reference-audio-${index}`);
+      const stored = await this.uploads.storeWorkerOutput(job.ownerId, { ...mp3, kind: 'audio', sourceKey: `${job.jobId}:reference-audio-${index}` });
+      return await this.sources.resolve(job.ownerId, String(stored.attachmentId), 'audio');
+    } finally { await rm(directory, { recursive: true, force: true }); }
   }
 
   private async validateProviderSource(source: ResolvedMediaSource, kind: 'image' | 'audio' | 'video', model: string): Promise<void> {
