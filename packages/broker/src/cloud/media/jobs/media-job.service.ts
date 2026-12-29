@@ -425,6 +425,13 @@ export class MediaJobService {
     return this.mutate(job, { assetState: 'failed', deliveryState: 'failed', failureCode });
   }
 
+  /** The tool's server has been told this job failed, ahead of its cost. Written once, so it is told once. */
+  failureAnnounced(job: MediaJob): Promise<MediaJob> {
+    if (job.providerState !== 'failed') throw new ConflictException('Only a failed media job can be announced as failed');
+    if (job.failureAnnouncedAt) return Promise.resolve(job);
+    return this.mutate(job, { failureAnnouncedAt: new Date() });
+  }
+
   delivered(job: MediaJob): Promise<MediaJob> {
     if (job.assetState !== 'ready') throw new ConflictException('Persist media assets before delivery');
     return this.mutate(job, { deliveryState: 'delivered' });

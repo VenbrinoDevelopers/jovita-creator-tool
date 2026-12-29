@@ -1720,23 +1720,58 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       : this.credentials.resolve(job.environment, job.packId, provider);
   }
 
+  /**
+   * The kind and the provider's own words travel with a failure, so the app can say why and Admin can show it.
+   * Reading the reason must never stand between a failed job and its refund: any problem here is 'unknown'.
+   */
+  private failureOf(job: MediaJob): Promise<MediaFailure> {
+    return (async () => this.jobs.failureDetails(job))().catch(() => ({ kind: 'unknown' as const }));
+  }
+
+  private failureFields(job: MediaJob, failure: MediaFailure): Record<string, unknown> {
+    return { errorKind: failure.kind, provider: job.provider, model: job.model,
+      // Whose provider account it was: a tool developer's own connection from Creator, or Jovita's own key.
+      keyOwner: typeof (job.pricingSnapshot as { credentialCreatorId?: unknown } | undefined)?.credentialCreatorId === 'string' ? 'creator' : 'jovita',
+      ...(failure.reason ? { errorReason: failure.reason } : {}), ...(failure.status ? { providerStatus: failure.status } : {}) };
+  }
+
+  /**
+   * A provider that fails a video does not always say what it charged, and the broker asks for up to two minutes
+   * before it takes the answer to be "nothing" (measureFailedVideo). Until 29 Dec 2026 the person waited through
+   * that: a refusal 50 seconds in reached them at about three minutes. A failed creation is never charged to the
+   * person, whatever it cost us, so their server is told at once, with the cost marked as still to come. The cost
+   * check carries on and the usual settlement sends the real figure later. Told once; never blocks the job.
+   */
+  private async announceFailure(job: MediaJob): Promise<MediaJob> {
+    if (!job.toolJobId || job.providerState !== 'failed' || job.failureAnnouncedAt) return job;
+    try {
+      const failure = await this.failureOf(job);
+      await this.invocations.completeToolMedia({ jobId: job.toolJobId, ownerId: job.ownerId, environment: job.environment, mediaJobId: job.jobId, callId: job.callId,
+        state: 'failed', attachmentIds: [], providerCostMicros: 0, costPending: true, errorCode: job.failureCode, ...this.failureFields(job, failure) });
+      this.logger.warn(`media_failure_announced jobId=${job.jobId} provider=${job.provider} model=${job.model} code=${job.failureCode ?? 'none'} kind=${failure.kind} reason=${JSON.stringify(failure.reason ?? '')}`);
+      return await this.jobs.failureAnnounced(job);
+    } catch (error) {
+      // The server was away or the job moved on: the next pass tries again, and the settlement tells it in any case.
+      this.logger.warn(`media_failure_announce_failed jobId=${job.jobId} reason=${error instanceof Error ? error.message.slice(0, 200) : String(error)}`);
+      return job;
+    }
+  }
+
   private async settle(job: MediaJob): Promise<void> {
     if (job.billingState === 'settled') return;
-    if (job.providerCostMicros === null) { await this.jobs.release(job, 30_000); return; }
+    if (job.providerCostMicros === null) {
+      job = await this.announceFailure(job);
+      await this.jobs.release(job, 30_000);
+      return;
+    }
     if (job.toolJobId) {
       if (job.providerState === 'succeeded' && !['ready', 'failed'].includes(job.assetState)) { await this.jobs.release(job, 10000); return; }
       const done = job.providerState === 'succeeded' && job.assetState === 'ready';
-      // The kind and the provider's own words travel with a failure, so the app can say why and Admin can show it.
-      // Reading the reason must never stand between a failed job and its refund: any problem here is 'unknown'.
-      const failure: MediaFailure | undefined = done || job.providerState === 'cancelled' ? undefined
-        : await (async () => this.jobs.failureDetails(job))().catch(() => ({ kind: 'unknown' as const }));
+      const failure = done || job.providerState === 'cancelled' ? undefined : await this.failureOf(job);
       if (failure) this.logger.warn(`media_failure jobId=${job.jobId} provider=${job.provider} model=${job.model} code=${job.failureCode ?? 'none'} kind=${failure.kind} status=${failure.status ?? 'none'} reason=${JSON.stringify(failure.reason ?? '')}`);
       await this.invocations.completeToolMedia({ jobId: job.toolJobId, ownerId: job.ownerId, environment: job.environment, mediaJobId: job.jobId, callId: job.callId,
         state: done ? 'done' : 'failed', attachmentIds: job.assetIds, providerCostMicros: job.providerCostMicros, errorCode: job.failureCode,
-        // Whose provider account it was: a tool developer's own connection from Creator, or Jovita's own key.
-        ...(failure ? { errorKind: failure.kind, provider: job.provider, model: job.model,
-          keyOwner: typeof (job.pricingSnapshot as { credentialCreatorId?: unknown } | undefined)?.credentialCreatorId === 'string' ? 'creator' : 'jovita',
-          ...(failure.reason ? { errorReason: failure.reason } : {}), ...(failure.status ? { providerStatus: failure.status } : {}) } : {}) });
+        ...(failure ? this.failureFields(job, failure) : {}) });
       if (job.assetState === 'ready' && job.deliveryState !== 'delivered') job = await this.jobs.delivered(job);
       job = await this.jobs.settled(job, `tool:${job.toolJobId}:${job.jobId}`);
       await this.jobs.release(job).catch(() => undefined);

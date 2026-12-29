@@ -45,6 +45,8 @@ export class MediaJob {
   @Prop({ type: Number, default: 0 }) attempts!: number;
   @Prop({ type: Boolean, default: false }) cancellationRequested!: boolean;
   @Prop({ type: String }) failureCode?: string;
+  /** When the tool's server was told of a failure whose cost was not known yet (see MediaJobWorker.announceFailure). */
+  @Prop({ type: Date }) failureAnnouncedAt?: Date;
   @Prop({ type: Date, index: true }) deadLetteredAt?: Date;
   @Prop({ type: Number, default: 0 }) revision!: number;
 }
