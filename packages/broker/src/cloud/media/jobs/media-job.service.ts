@@ -7,6 +7,7 @@ import { SecretCryptoService } from '../../core/security/secret-crypto.service.j
 import { MediaJob } from './media-job.schema.js';
 import { assertProviderTransition, MEDIA_RESULT_LIMIT_BYTES, mediaRequestHash, pollDelayMs, validateCost, type CostSource, type ProviderState } from './media-job.state.js';
 import { MEDIA_JOB_LEASE_MS } from './media-job-timing.js';
+import { classifyMediaFailure, type MediaFailure } from './media-failure.js';
 
 const MAX_AUTOMATED_ATTEMPTS = 50;
 
@@ -140,6 +141,24 @@ export class MediaJobService {
         ...(typeof result.provider_message === 'string' ? { message: result.provider_message } : {}),
       };
     } catch { return null; }
+  }
+
+  /**
+   * Why a failed job failed, sorted by kind, with the provider's own words for Admin. Read from the encrypted
+   * result, so nothing new is stored in the clear. Never throws: a failure with no readable record is 'unknown'.
+   */
+  async failureDetails(job: MediaJob): Promise<MediaFailure> {
+    let evidence: Record<string, unknown> | undefined;
+    try {
+      const stored = await this.jobs.findOne({ ownerId: job.ownerId, environment: job.environment,
+        jobId: job.jobId }).select('+resultEncrypted').lean();
+      // A job whose provider succeeded and whose result we then lost holds the success record, not a reason.
+      if (stored?.resultEncrypted && stored.providerState !== 'succeeded') {
+        const parsed: unknown = JSON.parse(this.crypto.decrypt(stored.resultEncrypted));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) evidence = parsed as Record<string, unknown>;
+      }
+    } catch { evidence = undefined; }
+    return classifyMediaFailure({ ...(job.failureCode ? { failureCode: job.failureCode } : {}), ...(evidence ? { evidence } : {}) });
   }
 
   async lease(now = new Date()): Promise<MediaJob | null> {

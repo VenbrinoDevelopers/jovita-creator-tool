@@ -73,6 +73,20 @@ describe('a finished provider result that cannot be stored', () => {
     expect(h.jobs.release.mock.calls.some(call => call[1] === 10_000)).toBe(false);
   });
 
+  it('tells the server why it failed, and a problem reading the reason never blocks the refund', async () => {
+    const told = harness(stuck, new MediaOutputLinkError('Monid audio link is not on the expected storage'));
+    (told.jobs as any).failureDetails = vi.fn(async () => ({ kind: 'result_lost', reason: 'link refused' }));
+    await told.worker.process(stuck);
+    expect(told.invocations.completeToolMedia).toHaveBeenCalledWith(expect.objectContaining({
+      state: 'failed', errorKind: 'result_lost', errorReason: 'link refused', provider: stuck.provider, model: stuck.model, keyOwner: 'jovita' }));
+
+    const broken = harness(stuck, new MediaOutputLinkError('Monid audio link is not on the expected storage'));
+    (broken.jobs as any).failureDetails = vi.fn(async () => { throw new Error('database gone'); });
+    await broken.worker.process(stuck);
+    expect(broken.invocations.completeToolMedia).toHaveBeenCalledWith(expect.objectContaining({ state: 'failed', errorKind: 'unknown' }));
+    expect(broken.jobs.settled).toHaveBeenCalledTimes(1);
+  });
+
   it('retries an ordinary error a bounded number of times, then ends', async () => {
     const early = harness(stuck, new Error('Monid audio download failed (503)'));
     await early.worker.process(stuck);

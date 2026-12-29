@@ -1,3 +1,4 @@
+import type { MediaFailure } from './media-failure.js';
 import { approvedVideoWorkflow, assertLiveVideoWorkflow } from './video-workflow.js';
 import { Injectable, Logger, type OnApplicationBootstrap } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
@@ -1724,8 +1725,18 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     if (job.providerCostMicros === null) { await this.jobs.release(job, 30_000); return; }
     if (job.toolJobId) {
       if (job.providerState === 'succeeded' && !['ready', 'failed'].includes(job.assetState)) { await this.jobs.release(job, 10000); return; }
+      const done = job.providerState === 'succeeded' && job.assetState === 'ready';
+      // The kind and the provider's own words travel with a failure, so the app can say why and Admin can show it.
+      // Reading the reason must never stand between a failed job and its refund: any problem here is 'unknown'.
+      const failure: MediaFailure | undefined = done || job.providerState === 'cancelled' ? undefined
+        : await (async () => this.jobs.failureDetails(job))().catch(() => ({ kind: 'unknown' as const }));
+      if (failure) this.logger.warn(`media_failure jobId=${job.jobId} provider=${job.provider} model=${job.model} code=${job.failureCode ?? 'none'} kind=${failure.kind} status=${failure.status ?? 'none'} reason=${JSON.stringify(failure.reason ?? '')}`);
       await this.invocations.completeToolMedia({ jobId: job.toolJobId, ownerId: job.ownerId, environment: job.environment, mediaJobId: job.jobId, callId: job.callId,
-        state: job.providerState === 'succeeded' && job.assetState === 'ready' ? 'done' : 'failed', attachmentIds: job.assetIds, providerCostMicros: job.providerCostMicros, errorCode: job.failureCode });
+        state: done ? 'done' : 'failed', attachmentIds: job.assetIds, providerCostMicros: job.providerCostMicros, errorCode: job.failureCode,
+        // Whose provider account it was: a tool developer's own connection from Creator, or Jovita's own key.
+        ...(failure ? { errorKind: failure.kind, provider: job.provider, model: job.model,
+          keyOwner: typeof (job.pricingSnapshot as { credentialCreatorId?: unknown } | undefined)?.credentialCreatorId === 'string' ? 'creator' : 'jovita',
+          ...(failure.reason ? { errorReason: failure.reason } : {}), ...(failure.status ? { providerStatus: failure.status } : {}) } : {}) });
       if (job.assetState === 'ready' && job.deliveryState !== 'delivered') job = await this.jobs.delivered(job);
       job = await this.jobs.settled(job, `tool:${job.toolJobId}:${job.jobId}`);
       await this.jobs.release(job).catch(() => undefined);
