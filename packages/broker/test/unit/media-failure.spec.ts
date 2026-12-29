@@ -85,4 +85,42 @@ describe('classifyMediaFailure', () => {
     expect(isMediaFailureKind('safety')).toBe(true);
     expect(isMediaFailureKind('nope')).toBe(false);
   });
+
+  it('reads Alibaba\'s picture check as the safety check, not as unknown', () => {
+    // Production, 29 Dec 2026: one person ran three times, was told to try again each time, and it was their pictures.
+    const error = '{"name": "DataInspectionFailed", "code": 400, "message": "Green net check rejected image (input)", "internal_name": "DataInspectionError"}';
+    expect(classifyMediaFailure({ failureCode: 'MEDIA_FAILED', evidence: { error } })).toMatchObject({ kind: 'safety' });
+    expect(classifyMediaFailure({ failureCode: 'MEDIA_FAILED', evidence: { provider_message: 'Green net check rejected image (input)', status: 400 } }).kind).toBe('safety');
+    expect(classifyMediaFailure({ failureCode: 'MEDIA_FAILED', evidence: { error: 'DataInspectionFailed' } }).kind).toBe('safety');
+  });
+
+  it('sorts the codes providers publish, before it has ever met them', () => {
+    const kind = (evidence: Record<string, unknown>) => classifyMediaFailure({ failureCode: 'MEDIA_FAILED', evidence }).kind;
+    // Alibaba, as text inside an OpenRouter failed-video answer.
+    expect(kind({ error: '{"name": "InvalidFile.NoHuman", "code": 400, "message": "No human detected in the image"}' })).toBe('request_invalid');
+    expect(kind({ error: '{"name": "InvalidFile.Duration", "code": 400, "message": "bad file"}' })).toBe('file_limit');
+    expect(kind({ error: '{"name": "InvalidFile.Format", "code": 400, "message": "bad file"}' })).toBe('file_format');
+    expect(kind({ error: '{"name": "Arrearage", "code": 400, "message": "Access denied, please make sure your account is in good standing."}' })).toBe('provider_balance');
+    expect(kind({ error: '{"name": "Throttling.RateQuota", "code": 429, "message": "Requests rate limit exceeded"}' })).toBe('provider_busy');
+    expect(kind({ error: '{"name": "InternalError.Timeout", "code": 500, "message": "no result"}' })).toBe('timeout');
+    // The safety service failing is not the person's picture being unsafe.
+    expect(kind({ error: '{"name": "InvalidParameter.DataInspection", "code": 400, "message": "Unable to download the media resource during the data inspection process."}' })).toBe('request_invalid');
+    expect(kind({ error: 'throttling.data_inspection' })).toBe('provider_busy');
+    expect(kind({ error: 'timeout.data_inspection' })).toBe('timeout');
+    // OpenRouter's provider metadata, Runware and ElevenLabs, in the code field.
+    expect(kind({ provider_code: 'content_policy_violation', provider_message: 'x' })).toBe('safety');
+    expect(kind({ provider_code: 'image_too_large', provider_message: 'x' })).toBe('file_limit');
+    expect(kind({ provider_code: 'rejectedContent', provider_message: 'x' })).toBe('safety');
+    expect(kind({ provider_code: 'conflictParameters', provider_message: 'x' })).toBe('timing_conflict');
+    expect(kind({ provider_code: 'serviceOverloaded', provider_message: 'x' })).toBe('provider_busy');
+    expect(kind({ provider_code: 'insufficient_credits', provider_message: 'x' })).toBe('provider_balance');
+    expect(kind({ provider_code: 'invalid_api_key', provider_message: 'x' })).toBe('provider_access');
+    expect(kind({ provider_code: 'audio_too_long', provider_message: 'x' })).toBe('file_limit');
+  });
+
+  it('does not take an ordinary word in a sentence for a code', () => {
+    expect(classifyMediaFailure({ failureCode: 'MEDIA_FAILED', evidence: { error: 'Video generation failed' } }).kind).toBe('unknown');
+    expect(classifyMediaFailure({ failureCode: 'MEDIA_FAILED', evidence: { error: 'A refusal was returned by throttling logic' } }).kind).toBe('provider_busy');
+    expect(classifyMediaFailure({ failureCode: 'MEDIA_FAILED', evidence: { error: 'An odd refusal came back from the model' } }).kind).toBe('unknown');
+  });
 });
