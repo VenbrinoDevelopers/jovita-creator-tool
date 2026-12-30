@@ -2,6 +2,8 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   RUNWARE_LIPSYNC_ROUTES, RunwareClient, isRunwareLipsyncModel, runwareCostMicros, runwareEvidence, runwareLipsyncTask, runwareTaskResult,
 } from '../../src/cloud/media/jobs/runware-lipsync.client.js';
+import { classifyMediaFailure } from '../../src/cloud/media/jobs/media-failure.js';
+import { MediaProviderRejection } from '../../src/cloud/media/jobs/openrouter-media.client.js';
 import { MediaJobWorker } from '../../src/cloud/media/jobs/media-job.worker.js';
 import { ToolComputeService } from '../../src/tools/tool-compute.service.js';
 import { runCredentialTest } from '../../src/operations/credential-test.definitions.js';
@@ -69,6 +71,24 @@ describe('Runware client', () => {
     const early = new RunwareClient('test-only', vi.fn(async () => json({ errors: [{ code: 'taskNotFound', taskUUID: TASK }] })) as never);
     expect((await early.status(TASK)).state).toBe('running');
   });
+  it('reads a failed task answered with HTTP 400 as the task failing, with its reason', async () => {
+    // Production, 29 Dec 2026: read as a refusal of the question, this was retried 50 times and the job parked.
+    const failed = new RunwareClient('test-only', vi.fn(async () => json({ errors: [{ code: 'rejectedContent', message: 'The input was flagged by moderation. See https://runware.ai/docs', taskUUID: TASK, taskType: 'videoInference' }] }, 400)) as never);
+    const result = await failed.status(TASK);
+    expect(result.state).toBe('failed');
+    expect(runwareEvidence(result.state, result.item, TASK)).toEqual({ id: TASK, status: 'failed', provider_code: 'rejectedContent', provider_message: 'The input was flagged by moderation. See [URL]' });
+    expect(classifyMediaFailure({ failureCode: 'PROVIDER_FAILED', evidence: runwareEvidence(result.state, result.item, TASK) }).kind).toBe('safety');
+    // A task Runware does not list yet is still starting, whatever status the answer carries.
+    const early = new RunwareClient('test-only', vi.fn(async () => json({ errors: [{ code: 'taskNotFound', taskUUID: TASK }] }, 400)) as never);
+    expect((await early.status(TASK)).state).toBe('running');
+    // Our key, our money, a rate limit, a server fault or an answer with nothing in it are not the task failing.
+    for (const [status, body] of [[401, { errors: [{ code: 'invalidApiKey', message: 'x' }] }], [402, { errors: [{ code: 'insufficientCredits', message: 'x' }] }],
+      [429, { errors: [{ code: 'serviceOverloaded', message: 'x' }] }], [502, { errors: [{ code: 'unavailableProvider', message: 'x' }] }], [400, {}]] as const) {
+      const client = new RunwareClient('test-only', vi.fn(async () => json(body, status)) as never);
+      await expect(client.status(TASK)).rejects.toBeInstanceOf(MediaProviderRejection);
+    }
+  });
+
   it('downloads only from Runware storage', async () => {
     const client = new RunwareClient('test-only', vi.fn(async () => new Response(new Uint8Array([1]), { headers: { 'content-type': 'video/mp4' } })) as never);
     await expect(client.videoContent({ videoURL: 'https://evil.example/x.mp4' })).rejects.toThrow('expected storage');

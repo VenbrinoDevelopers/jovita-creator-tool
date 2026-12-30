@@ -179,7 +179,19 @@ export class RunwareClient {
   /** The task as Runware reports it now. */
   async status(taskUUID: string, signal?: AbortSignal): Promise<{ state: RunwareTaskState; item: Record<string, unknown> }> {
     if (!UUID.test(taskUUID)) throw new Error('Invalid Runware task id');
-    const { json } = await this.post([{ taskType: 'getResponse', taskUUID }], false, signal);
+    let json: Record<string, unknown>;
+    try {
+      ({ json } = await this.post([{ taskType: 'getResponse', taskUUID }], false, signal));
+    } catch (error) {
+      // Runware answers a status question about a failed task with HTTP 400 and the task's own error. That is the
+      // task's result, not a refusal of the question: read as a refusal it was asked again and again until the job
+      // was parked, with the reason thrown away each time (production, 29 Dec 2026: a Kling 4.5 video asked 50 times
+      // in ten minutes, then left "running" with the person's money held). A key, money or rate answer is about us
+      // and is still retried.
+      if (!(error instanceof MediaProviderRejection) || error.status < 400 || error.status >= 500
+        || [401, 402, 403, 408, 429].includes(error.status) || (!error.providerCode && !error.providerMessage)) throw error;
+      json = { errors: [{ taskUUID, ...(error.providerCode ? { code: error.providerCode } : {}), ...(error.providerMessage ? { message: error.providerMessage } : {}) }] };
+    }
     const result = runwareTaskResult(json, taskUUID);
     // A task Runware has not listed yet is still starting, not failed.
     if (result.state === 'failed' && typeof result.item.code === 'string' && /not ?found/i.test(result.item.code)) return { state: 'running', item: {} };
