@@ -15,6 +15,7 @@ import { RunwareClient, isRunwareLipsyncModel, runwareCostMicros, runwareEvidenc
 import { isRunwareBackgroundVideoModel, runwareBackgroundVideoRoute, runwareBackgroundVideoTask } from './runware-background.client.js';
 import { isRunwareUpscaleVideoModel, runwareUpscaleCapMicros, runwareUpscaleVideoRoute, runwareUpscaleVideoTask } from './runware-upscale.client.js';
 import { type RunwareVideoResolution, isRunwareVideoModel, runwareVideoCapMicros, runwareVideoRoute, runwareVideoTask } from './runware-video.client.js';
+import { isRunwareSoundModel, runwareSoundRoute, runwareSoundTask } from './runware-sound.client.js';
 import { MonidAudioClient, isMonidAudioModel, monidAudioBody, monidAudioEvidence, monidAudioRoute, monidAudioState, monidListedMicrosPerUnit, monidTextUnits } from './monid-audio.client.js';
 import { MONID_EDIT_MAX_REFERENCES, MonidVideoClient, type MonidVideoRoute, isMonidVideoModel, monidListedMicrosPerSecond, monidRunCostMicros, monidTalkingSeconds, monidVideoEvidence, monidVideoRoute, monidVideoState } from './monid-video.client.js';
 import { MiniappProviderCredentialService } from '../../saas-store/miniapp-provider-credential.service.js';
@@ -222,14 +223,16 @@ export class MediaJobWorker implements OnApplicationBootstrap {
         return;
       }
       if (job.providerState === 'queued') job = await this.dispatch(job, work.request);
-      // Video, and sound on Monid, run asynchronously: poll until the provider finishes.
-      const asynchronous = work.request.kind === 'video' || this.isMonidAudio(job);
+      // Video, and sound on Monid or Runware, run asynchronously: poll until the provider finishes.
+      const asynchronous = work.request.kind === 'video' || this.isMonidAudio(job) || this.isRunwareSound(job);
       if (asynchronous && (job.providerState === 'running' || (job.providerState === 'unknown' && job.providerRequestId))) job = await this.poll(job);
       if (job.providerState === 'succeeded' && job.assetState !== 'failed') {
         job = work.request.kind === 'video'
           ? await this.persist(await this.measureCompletedVideo(job, work.result), work.request)
           : this.isMonidAudio(job)
             ? await this.persistMonidAudio(await this.measureMonidAudio(job, work.result ?? {}), work.request)
+            : this.isRunwareSound(job)
+            ? await this.persistRunwareSound(await this.measureRunwareLipsync(job, work.result ?? {}))
             : await this.recoverSynchronousPersistence(job, work.request);
       }
       if (work.request.kind === 'video' && ['failed', 'cancelled'].includes(job.providerState))
@@ -343,6 +346,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       if (request.kind === 'video' && isRunwareBackgroundVideoModel(request.model)) return this.dispatchRunwareBackground(job, request);
       if (request.kind === 'video' && isRunwareUpscaleVideoModel(request.model)) return this.dispatchRunwareUpscale(job, request);
       if (request.kind === 'video' && isRunwareVideoModel(request.model)) return this.dispatchRunwareVideo(job, request);
+      if (request.kind === 'audio' && isRunwareSoundModel(request.model)) return this.dispatchRunwareSound(job, request);
       if (request.kind !== 'video' || !isRunwareLipsyncModel(request.model)) throw new MediaRouteCompatibilityError('VIDEO_ROUTE_UNAVAILABLE', 'Selected Runware media route is not supported');
       return this.dispatchRunwareLipsync(job, request);
     }
@@ -1043,6 +1047,45 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     return this.jobs.transition(job, 'running', taskUUID);
   }
 
+  /**
+   * One sound effect from words on Runware (Sound Effects tool), on the developer's own Runware key. The seconds must
+   * fit the route and the approved allowance. Polling and measuring are the lip-sync ones.
+   */
+  private async dispatchRunwareSound(job: MediaJob, request: Record<string, unknown>): Promise<MediaJob> {
+    const route = runwareSoundRoute(request.model);
+    if (request.source_audio_attachment_id !== undefined || request.source_video_attachment_id !== undefined || request.voice !== undefined) {
+      throw new MediaRouteCompatibilityError('SOUND_INPUT_UNSUPPORTED', 'A sound effect takes a description and a length only');
+    }
+    const seconds = Number(request.duration);
+    const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units);
+    if (job.toolJobId && (!Number.isFinite(units) || seconds > units)) {
+      throw new MediaRouteCompatibilityError('COMPUTE_ALLOWANCE_EXCEEDED', 'The sound is longer than the approved seconds');
+    }
+    const taskUUID = RunwareClient.newTaskId();
+    let task: Record<string, unknown>;
+    try { task = runwareSoundTask(route, { taskUUID, prompt: typeof request.prompt === 'string' ? request.prompt : '', seconds }); }
+    catch (error) { throw new MediaRouteCompatibilityError('SOUND_INPUT_INVALID', error instanceof Error ? error.message : 'Invalid sound request'); }
+    const client = new RunwareClient(this.key(await this.jobCredentials(job, 'runware')));
+    job = await this.jobs.transition(job, 'dispatching');
+    await client.submit(task);
+    return this.jobs.transition(job, 'running', taskUUID);
+  }
+
+  /** The sound link is read again from the task (never stored) and the WAV stored right after it finishes. */
+  private async persistRunwareSound(job: MediaJob): Promise<MediaJob> {
+    if (job.assetState === 'ready') return job;
+    const client = new RunwareClient(this.key(await this.jobCredentials(job, 'runware')));
+    const { state, item } = await client.status(job.providerRequestId!);
+    if (state !== 'completed') throw new Error('Runware sound is not ready');
+    const directory = await mkdtemp(join(tmpdir(), 'jovita-sound-'));
+    try {
+      const staged = await stageProviderMedia(await client.audioContent(item), join(directory, 'sound.wav'), 'audio');
+      const prepared = await this.processing.prepare({ path: staged.path, kind: 'audio', directory });
+      const asset = await this.persistPrepared(job, { ...staged, fileName: 'sound.wav', kind: 'audio' }, prepared);
+      return this.jobs.assetsReady(job, [String(asset.attachmentId)]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  }
+
   private async pollRunwareLipsync(job: MediaJob): Promise<MediaJob> {
     const client = new RunwareClient(this.key(await this.jobCredentials(job, 'runware')));
     const begun = await this.jobs.beginPoll(job); job = begun.job;
@@ -1069,7 +1112,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
     const units = Number((job.pricingSnapshot.allowance as { units?: unknown } | undefined)?.units);
     const upscale = isRunwareUpscaleVideoModel(job.model);
     const made = isRunwareVideoModel(job.model);
-    const route = upscale || made ? undefined : isRunwareBackgroundVideoModel(job.model) ? runwareBackgroundVideoRoute(job.model) : runwareLipsyncRoute(job.model);
+    const route = upscale || made ? undefined : isRunwareSoundModel(job.model) ? runwareSoundRoute(job.model) : isRunwareBackgroundVideoModel(job.model) ? runwareBackgroundVideoRoute(job.model) : runwareLipsyncRoute(job.model);
     const cap = made
       ? runwareVideoCapMicros(runwareVideoRoute(job.model), String((await this.jobs.readWork(job)).request.resolution ?? '') === '1080p' ? '1080p' : '480p', Number.isFinite(units) ? units : runwareVideoRoute(job.model).maxSeconds)
       : upscale
@@ -2442,6 +2485,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
   }
   private isSpeechModel(model: string) { return isSpeechModel(model); }
   private isMonidAudio(job: MediaJob) { return job.provider === 'monid' && isMonidAudioModel(job.model); }
+  private isRunwareSound(job: MediaJob) { return job.provider === 'runware' && isRunwareSoundModel(job.model); }
   private isDialogue(request: Record<string, unknown>) { return request.kind === 'audio' && request.model === 'fish-audio/s2.1-pro' && Array.isArray(request.segments); }
   private isElevenCompound(job: MediaJob, request: Record<string, unknown>) { return job.provider === 'elevenlabs' && request.kind === 'audio' && ['extend', 'remix', 'replace-section', 'insert-section'].includes(this.operation(job.operationId)); }
   private withoutInternal(request: Record<string, unknown>) {

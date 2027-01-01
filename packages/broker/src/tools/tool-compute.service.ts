@@ -12,6 +12,8 @@ import { ToolRunwareImageService } from './tool-runware-image.service.js';
 // Upscale (9 Dec 2026): pictures and clips on the developer's own Runware key.
 import { isRunwareUpscaleImageModel, isRunwareUpscaleVideoModel, pictureSize } from '../cloud/media/jobs/runware-upscale.client.js';
 import { isRunwareVideoModel } from '../cloud/media/jobs/runware-video.client.js';
+// Sound Effects (1 Jan 2027): one sound from words, on the developer's own Runware key.
+import { isRunwareSoundModel } from '../cloud/media/jobs/runware-sound.client.js';
 import { ToolRunwareUpscaleService } from './tool-runware-upscale.service.js';
 import { isWiroVideoModel } from '../cloud/media/jobs/wiro-video.client.js';
 import { BadRequestException, ServiceUnavailableException, ConflictException, Injectable } from '@nestjs/common';
@@ -118,15 +120,16 @@ export class ToolComputeService {
       || isRunwareVideoModel(model));
     const runwareUpscale = kind === 'image' && isRunwareUpscaleImageModel(model);
     const runwareImage = kind === 'image' && (isRunwareBackgroundImageModel(model) || runwareUpscale);
-    if ((runwareLipsync || runwareImage) && input.provider !== 'runware') throw new BadRequestException('This model runs on Runware only');
-    if (input.provider === 'runware' && !runwareLipsync && !runwareImage) throw new BadRequestException('Only reviewed lip-sync and background removal models run on Runware');
-    if ((runwareLipsync || runwareImage) && !input.credentialCreatorId) throw new BadRequestException('This model needs the tool developer\'s own Runware connection');
+    const runwareSound = kind === 'audio' && isRunwareSoundModel(model);
+    if ((runwareLipsync || runwareImage || runwareSound) && input.provider !== 'runware') throw new BadRequestException('This model runs on Runware only');
+    if (input.provider === 'runware' && !runwareLipsync && !runwareImage && !runwareSound) throw new BadRequestException('Only reviewed lip-sync, video, picture and sound models run on Runware');
+    if ((runwareLipsync || runwareImage || runwareSound) && !input.credentialCreatorId) throw new BadRequestException('This model needs the tool developer\'s own Runware connection');
     // Music and stem separation reuse Music Studio's routes on the developer's own ElevenLabs or OpenRouter key.
     const music = kind === 'audio' && isToolMusicModel(model);
     if (music && input.provider !== TOOL_MUSIC_MODELS[model!]!.provider) throw new BadRequestException(`This music model runs on ${TOOL_MUSIC_MODELS[model!]!.provider} only`);
     if (input.provider === 'elevenlabs' && !music) throw new BadRequestException('Only reviewed music routes run on ElevenLabs');
     if (music && input.provider === 'elevenlabs' && !input.credentialCreatorId) throw new BadRequestException('Music needs the tool developer\'s own ElevenLabs connection');
-    if (input.provider !== 'openrouter' && !(input.provider === 'openai' && kind === 'image') && input.provider !== 'monid' && !wiroVideo && !stockData && !music && !runwareLipsync && !runwareImage) throw new BadRequestException('Unsupported approved provider');
+    if (input.provider !== 'openrouter' && !(input.provider === 'openai' && kind === 'image') && input.provider !== 'monid' && !wiroVideo && !stockData && !music && !runwareLipsync && !runwareImage && !runwareSound) throw new BadRequestException('Unsupported approved provider');
     if (music) {
       let compiled: ReturnType<typeof compileToolMusic>;
       try { compiled = compileToolMusic(model!, input.request); }

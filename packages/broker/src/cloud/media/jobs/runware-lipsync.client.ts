@@ -82,12 +82,12 @@ export function runwareLipsyncTask(route: RunwareLipsyncRoute, input: { taskUUID
 
 export type RunwareTaskState = 'running' | 'completed' | 'failed';
 
-/** Reads one task out of a Runware response: success with a video, an error for it, or still processing. */
+/** Reads one task out of a Runware response: success with a video or a sound, an error for it, or still processing. */
 export function runwareTaskResult(body: Record<string, unknown>, taskUUID: string): { state: RunwareTaskState; item: Record<string, unknown> } {
   const errors = (Array.isArray(body.errors) ? body.errors : []).map(object).filter(row => row.taskUUID === taskUUID || row.taskUUID === undefined);
   if (errors.length) return { state: 'failed', item: errors[0]! };
   const rows = (Array.isArray(body.data) ? body.data : []).map(object).filter(row => row.taskUUID === taskUUID);
-  const done = rows.find(row => row.status === 'success' && typeof row.videoURL === 'string');
+  const done = rows.find(row => row.status === 'success' && (typeof row.videoURL === 'string' || typeof row.audioURL === 'string'));
   if (done) return { state: 'completed', item: done };
   if (rows.some(row => row.status === 'error')) return { state: 'failed', item: rows.find(row => row.status === 'error')! };
   return { state: 'running', item: rows.at(-1) ?? {} };
@@ -211,5 +211,10 @@ export class RunwareClient {
     });
     if (!response.ok) { await response.body?.cancel(); throw new Error(`Runware video download failed (${response.status})`); }
     return response;
+  }
+
+  /** Downloads the finished sound, under the same storage rule as a video. */
+  async audioContent(item: Record<string, unknown>, signal?: AbortSignal): Promise<Response> {
+    return this.videoContent({ videoURL: item.audioURL }, signal);
   }
 }
