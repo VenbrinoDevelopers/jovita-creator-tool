@@ -11,7 +11,7 @@ import { MonidVideoClient, monidRunCostMicros } from './monid-video.client.js';
 export interface MonidAudioRoute {
   provider: 'heygen' | 'elevenlabs' | 'fishaudio' | 'minimax';
   endpoint: string;
-  operation: 'speech-to-speech' | 'text-to-speech' | 'music';
+  operation: 'speech-to-speech' | 'text-to-speech' | 'music' | 'sound';
   /** The Monid price variant: `when[key] === value`. `send` puts the value in the body (model choice). */
   variant?: { key: string; value: string; send: boolean };
   /** What Monid bills: seconds of input audio, characters of text, or UTF-8 bytes of text. */
@@ -56,6 +56,10 @@ export const MONID_AUDIO_ROUTES: Readonly<Record<string, MonidAudioRoute>> = {
   // Prompt-only generation, 3-300 s, billed per second of the length asked for ($0.15 a minute). No edits.
   'monid-elevenlabs/music': { provider: 'elevenlabs', endpoint: '/v1/music', operation: 'music',
     variant: { key: 'model_id', value: 'music_v2', send: true }, unit: 'second', maxMicrosPerUnit: 2_500, voice: /^$/, output: 'monid-mp3', maxInputSeconds: 300 },
+  // One sound effect from words (Sound Effects, founder, 2 Jan 2027): $0.12 a minute, billed for the exact length asked for.
+  // ElevenLabs removes this model on 1 March 2027; Monid listed no newer one on 2 Jan 2027.
+  'monid-elevenlabs/sound-v2': { provider: 'elevenlabs', endpoint: '/v1/sound-generation', operation: 'sound',
+    variant: { key: 'model_id', value: 'eleven_text_to_sound_v2', send: true }, unit: 'second', maxMicrosPerUnit: 2_000, voice: /^$/, output: 'monid-mp3', maxInputSeconds: 30 },
   'minimax/music-3.0': { provider: 'minimax', endpoint: '/v1/music_generation', operation: 'music',
     variant: { key: 'model', value: 'music-3.0', send: true }, unit: 'song', maxMicrosPerUnit: 150_000, voice: /^$/, output: 'minimax-mp3' },
 };
@@ -101,8 +105,15 @@ export function monidTextUnits(route: MonidAudioRoute, text: string): number {
  * The exact Monid body. Text-to-speech takes text and a voice; speech-to-speech takes a short-lived HTTPS link to the
  * recording and the target voice. Nothing else from the tool request reaches the provider.
  */
-export function monidAudioBody(route: MonidAudioRoute, input: { voice: string; text?: string; audioUrl?: string; seconds?: number; language?: string; removeBackgroundNoise?: boolean; prompt?: string; lyrics?: string; instrumental?: boolean }): Record<string, unknown> {
+export function monidAudioBody(route: MonidAudioRoute, input: { voice: string; text?: string; audioUrl?: string; seconds?: number; language?: string; removeBackgroundNoise?: boolean; prompt?: string; lyrics?: string; instrumental?: boolean; loop?: boolean }): Record<string, unknown> {
   const model = route.variant?.send ? { [route.variant.key]: route.variant.value } : {};
+  if (route.operation === 'sound') {
+    const text = input.prompt?.trim() ?? '';
+    if (text.length < 2 || text.length > 450) throw new Error('The sound description must be 2-450 characters');
+    const seconds = Number(input.seconds);
+    if (!Number.isInteger(seconds) || seconds < 1 || seconds > (route.maxInputSeconds ?? 30)) throw new Error('A sound must be 1-30 whole seconds');
+    return { text, duration_seconds: seconds, ...model, ...(input.loop === true ? { loop: true } : {}) };
+  }
   if (route.operation === 'music' && route.provider === 'elevenlabs') {
     const prompt = input.prompt?.trim() ?? '';
     if (!prompt || prompt.length > 2000) throw new Error('A music prompt of 1-2000 characters is required');

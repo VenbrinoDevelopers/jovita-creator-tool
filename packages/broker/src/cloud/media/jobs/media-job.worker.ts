@@ -726,7 +726,7 @@ export class MediaJobWorker implements OnApplicationBootstrap {
       if (typeof savedVoiceId !== 'string' || request.voice !== undefined) {
         throw new MediaRouteCompatibilityError('SPEECH_VOICE_UNAVAILABLE', 'Choose one saved voice or one library voice');
       }
-    } else if (route.operation !== 'music' && !route.voice.test(voice)) throw new MediaRouteCompatibilityError('SPEECH_VOICE_UNAVAILABLE', 'Choose a voice id from this provider\'s voice library');
+    } else if (route.operation !== 'music' && route.operation !== 'sound' && !route.voice.test(voice)) throw new MediaRouteCompatibilityError('SPEECH_VOICE_UNAVAILABLE', 'Choose a voice id from this provider\'s voice library');
     const client = new MonidAudioClient(this.key(await this.jobCredentials(job, 'monid')));
     const listed = monidListedMicrosPerUnit(await client.inspectAudio(route), route);
     if (listed === null || listed > route.maxMicrosPerUnit) {
@@ -743,6 +743,14 @@ export class MediaJobWorker implements OnApplicationBootstrap {
           lyrics: typeof request.lyrics === 'string' ? request.lyrics : undefined, instrumental: request.instrumental === true,
           seconds: Number(request.duration) });
       } catch (error) { throw new MediaRouteCompatibilityError('MUSIC_INPUT_INVALID', error instanceof Error ? error.message : 'Invalid song request'); }
+    } else if (route.operation === 'sound') {
+      if (request.source_audio_attachment_id !== undefined || request.source_video_attachment_id !== undefined || request.voice !== undefined) {
+        throw new MediaRouteCompatibilityError('SOUND_INPUT_UNSUPPORTED', 'A sound effect takes a description only');
+      }
+      try {
+        body = monidAudioBody(route, { voice: '', prompt: typeof request.prompt === 'string' ? request.prompt : undefined,
+          seconds: Number(request.duration), loop: request.loop === true });
+      } catch (error) { throw new MediaRouteCompatibilityError('SOUND_INPUT_INVALID', error instanceof Error ? error.message : 'Invalid sound request'); }
     } else if (route.operation === 'text-to-speech') {
       if (request.source_audio_attachment_id !== undefined || request.source_video_attachment_id !== undefined) {
         throw new MediaRouteCompatibilityError('SPEECH_INPUT_UNSUPPORTED', 'Text-to-speech takes text, not a recording');

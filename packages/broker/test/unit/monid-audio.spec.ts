@@ -267,6 +267,41 @@ describe('media worker on Monid sound', () => {
     expect(job.assetState).toBe('ready');
     expect(h.uploads.storeWorkerOutput).toHaveBeenCalledWith('buyer', expect.objectContaining({ fileName: 'voice.wav', mimeType: 'audio/wav' }));
   });
+  describe('a sound effect from words', () => {
+    const model = 'monid-elevenlabs/sound-v2';
+    const route = MONID_AUDIO_ROUTES[model]!;
+    const listed = perMinute('model_id', 'eleven_text_to_sound_v2');
+    const request = { kind: 'audio', model, prompt: ' Rain on a window ', duration: 5, loop: true, route_id: 'audio:monid-elevenlabs/sound-v2:second' };
+    it('pins the price, the model and the limits', () => {
+      expect(monidListedMicrosPerUnit(listed, route)).toBe(2_000);
+      expect(monidAudioBody(route, { voice: '', prompt: 'Door knock', seconds: 3 })).toEqual({ text: 'Door knock', duration_seconds: 3, model_id: 'eleven_text_to_sound_v2' });
+      for (const bad of [{ prompt: '', seconds: 3 }, { prompt: 'x'.repeat(451), seconds: 3 }]) expect(() => monidAudioBody(route, { voice: '', ...bad })).toThrow('2-450');
+      for (const seconds of [0, 2.5, 31, Number.NaN]) expect(() => monidAudioBody(route, { voice: '', prompt: 'rain', seconds })).toThrow('1-30');
+    });
+    it('makes one paid run with the description, length and loop only', async () => {
+      const h = harness({ listed });
+      const job = await h.worker.dispatch({ ...baseJob, model }, request);
+      expect(job.providerState).toBe('running');
+      const runs = sent(h.fetcher, '/v1/run') as [string, RequestInit][];
+      expect(runs).toHaveLength(1);
+      expect(JSON.parse(String(runs[0]![1].body))).toEqual({ provider: 'elevenlabs', endpoint: '/v1/sound-generation',
+        input: { body: { text: 'Rain on a window', duration_seconds: 5, loop: true, model_id: 'eleven_text_to_sound_v2' } } });
+    });
+    it('pays for nothing when the price rises or the input is wrong', async () => {
+      const pricey = harness({ listed: perMinute('model_id', 'eleven_text_to_sound_v2', 0.2) });
+      await expect(pricey.worker.dispatch({ ...baseJob, model }, request)).rejects.toMatchObject({ code: 'SPEECH_PRICE_CHANGED' });
+      const wrong = harness({ listed });
+      await expect(wrong.worker.dispatch({ ...baseJob, model }, { ...request, source_audio_attachment_id: 'att_x' })).rejects.toMatchObject({ code: 'SOUND_INPUT_UNSUPPORTED' });
+      await expect(wrong.worker.dispatch({ ...baseJob, model }, { ...request, prompt: '' })).rejects.toMatchObject({ code: 'SOUND_INPUT_INVALID' });
+      for (const h of [pricey, wrong]) expect(sent(h.fetcher, '/v1/run')).toHaveLength(0);
+    });
+    it('counts a refused run as failed, with no cost', async () => {
+      const refused = { runId: '01M8GM6PW3WCV1JDY1TFVYBMCA', status: 'COMPLETED', outcome: 'FAILED', output: null, cost: { value: 0, currency: 'USD' } };
+      const h = harness({ listed, run: refused });
+      const lost = await h.worker.poll({ ...baseJob, model, providerState: 'running', providerRequestId: '01M8GM6PW3WCV1JDY1TFVYBMCA' });
+      expect([lost.providerState, lost.providerCostMicros]).toEqual(['failed', 0]);
+    });
+  });
   it('refuses an audio link that is not on the expected storage', async () => {
     const h = harness({ run: { ...heygenDone, output: { audio_url: 'https://evil.example/a.wav' } } });
     await expect(h.worker.persistMonidAudio({ ...baseJob, providerState: 'succeeded', providerRequestId: '01M8GM6PW3WCV1JDY1TFVYBMCA' }, s2s)).rejects.toThrow('expected storage');
